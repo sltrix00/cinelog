@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CopyCheck,
   Database,
   Download,
   FileSpreadsheet,
@@ -55,6 +56,7 @@ interface SettingsModalProps {
   onExportJson: () => void;
   onExportCsv: () => void;
   onOpenImportModal: () => void;
+  onOpenDuplicateCleanup?: () => void;
   onReenrichMovies: () => void;
   onDeleteAllEntries: () => Promise<void> | void;
   onResetDemo: () => void;
@@ -192,6 +194,7 @@ export function SettingsModal({
   onExportJson,
   onExportCsv,
   onOpenImportModal,
+  onOpenDuplicateCleanup,
   onReenrichMovies,
   onDeleteAllEntries,
   onResetDemo,
@@ -675,6 +678,30 @@ export function SettingsModal({
                   </div>
                 )}
               </div>
+
+              {/* Duplicate Cleanup */}
+              {onOpenDuplicateCleanup && (
+                <div className="rounded-2xl bg-canvas/40 border border-line p-4 space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">Проверка на дубликаты</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Поиск и склейка совпадающих просмотров из разных источников (TXT, Letterboxd, IMDb, ручной ввод)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={entriesCount < 2}
+                    onClick={() => {
+                      onClose();
+                      onOpenDuplicateCleanup();
+                    }}
+                    className="inline-flex items-center gap-2 min-h-10 px-3.5 py-2 rounded-xl bg-card hover:bg-cardElevated disabled:opacity-50 border border-line hover:border-lineStrong text-xs font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
+                  >
+                    <CopyCheck className="w-3.5 h-3.5 text-[#45d1c6]" aria-hidden="true" />
+                    <span>Проверить дубликаты</span>
+                  </button>
+                </div>
+              )}
 
               {/* Danger Zone */}
               <div className="rounded-2xl bg-[#f06292]/5 border border-[#f06292]/25 p-4 space-y-3">

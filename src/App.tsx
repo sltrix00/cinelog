@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, RotateCcw } from 'lucide-react';
 import { AddWatchModal, type AddWatchPayload } from './components/AddWatchModal';
 import { AuthModal } from './components/AuthModal';
+import { DuplicateCleanupModal } from './components/DuplicateCleanupModal';
 import { Header } from './components/Header';
 import { JournalSection } from './components/JournalSection';
 import { LandingPage } from './components/LandingPage';
@@ -36,7 +37,7 @@ import {
   peekPendingSignupNickname,
   resolveAuthSyncAction,
 } from './lib/authHelpers';
-import { parsedRowsToLocalWatchEntries } from './lib/csvImport';
+import { applyImportPlanLocally } from './lib/importReconciler';
 import { DEMO_ENTRIES, SIM_DAY_OF_YEAR, SIM_YEAR } from './lib/demoData';
 import { exportWatchEntriesAsCsv, exportWatchEntriesAsJson } from './lib/exportData';
 import { formatDashboardSubtitle, resolveProfileNickname } from './lib/headerHelpers';
@@ -48,7 +49,7 @@ import {
   type UserSettings,
 } from './lib/settings';
 import {
-  batchUpsertImportedRows,
+  applyImportPlanToSupabase,
   deleteAllWatchLogs,
   deleteWatchLogById,
   deleteWatchLogsByIds,
@@ -62,7 +63,15 @@ import {
   signOutAccount,
   updateWatchLogById,
 } from './lib/supabase';
-import type { ParsedImportRow, ReenrichSummary, WatchEntry, YearFilter } from './types/cinelog';
+import type {
+  ApplyImportPlanResult,
+  ImportCommitPlan,
+  MovieRecord,
+  ReenrichSummary,
+  TmdbBatchStats,
+  WatchEntry,
+  YearFilter,
+} from './types/cinelog';
 
 function DashboardSkeleton() {
   return (
@@ -94,6 +103,7 @@ export function App() {
   const [editingEntry, setEditingEntry] = useState<WatchEntry | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [duplicateCleanupOpen, setDuplicateCleanupOpen] = useState(false);
   const [userSettings, setUserSettings] = useState<UserSettings>(() => loadUserSettings());
   const [authModalInitialMode, setAuthModalInitialMode] = useState<'login' | 'register'>('login');
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
@@ -534,37 +544,59 @@ export function App() {
     );
   };
 
-  const handleConfirmImport = async (
-    rows: ParsedImportRow[],
-    replaceDemo: boolean,
-    onProgress?: (done: number, total: number) => void
-  ) => {
+  const handleApplyImportPlan = async (
+    plan: ImportCommitPlan,
+    moviesById: Map<string, MovieRecord>,
+    options?: {
+      replaceDemo?: boolean;
+      tmdbStats?: TmdbBatchStats;
+      onProgress?: (done: number, total: number) => void;
+    }
+  ): Promise<ApplyImportPlanResult> => {
     if (!isDemoMode && isSupabaseConfigured && userEmail) {
-      const result = await batchUpsertImportedRows(rows, onProgress);
+      const result = await applyImportPlanToSupabase(plan, options?.onProgress);
       await loadCloudEntries();
-      if (!result.tmdbConfigured || result.errorCode) {
+      const stats = options?.tmdbStats;
+      if (stats && (!stats.tmdbConfigured || stats.errorCode)) {
         showToast(
-          `Импортировано ${result.importedCount} просмотров, но TMDB недоступен: ${
-            result.errorMessage ?? result.errorCode ?? 'проверьте токен TMDB'
+          `Применено: +${result.inserted}, обновлено ${result.updated}, удалено ${result.deleted}, но TMDB недоступен: ${
+            stats.errorMessage ?? stats.errorCode ?? 'проверьте токен TMDB'
           }`,
           'error'
         );
       } else {
         showToast(
-          `Импортировано ${result.importedCount} просмотров · TMDB распознал ${result.matchedMovies} из ${result.moviesResolved} фильмов.`
+          `Готово: добавлено ${result.inserted}, обновлено ${result.updated}${
+            result.deleted > 0 ? `, удалено дублей ${result.deleted}` : ''
+          }.`
         );
       }
-      return;
+      return result;
     }
 
-    const importedEntries = parsedRowsToLocalWatchEntries(rows);
-    setEntries((prev) => (replaceDemo ? importedEntries : [...importedEntries, ...prev]));
+    const replaceDemo = Boolean(options?.replaceDemo);
+    const nextEntries = applyImportPlanLocally(entries, plan, moviesById, replaceDemo);
+    setEntries(nextEntries);
     setDemoWasModified(true);
-    const latestYear = importedEntries
-      .map((e) => Number.parseInt(e.watched_date.slice(0, 4), 10))
-      .find((y) => Number.isInteger(y) && y >= 1888 && y <= 2100);
-    if (latestYear && selectedYear !== 'all') setSelectedYear(latestYear);
-    showToast(`Импортировано ${importedEntries.length} записей!`);
+
+    if (replaceDemo && plan.inserts.length > 0) {
+      const latestYear = plan.inserts
+        .map((ins) => Number.parseInt(ins.watched_date.slice(0, 4), 10))
+        .find((y) => Number.isInteger(y) && y >= 1888 && y <= 2100);
+      if (latestYear && selectedYear !== 'all') setSelectedYear(latestYear);
+    }
+
+    const localResult: ApplyImportPlanResult = {
+      inserted: plan.inserts.length,
+      updated: plan.updates.length,
+      deleted: plan.deletes.length,
+    };
+    showToast(
+      `Готово: добавлено ${localResult.inserted}, обновлено ${localResult.updated}${
+        localResult.deleted > 0 ? `, удалено дублей ${localResult.deleted}` : ''
+      }.`
+    );
+    return localResult;
   };
 
   const handleDeleteEntry = async (id: string) => {
@@ -909,7 +941,14 @@ export function App() {
         initialTab={addModalInitialTab}
         ratingFormat={userSettings.ratingFormat}
         existingEntries={entries}
-        onConfirmImport={handleConfirmImport}
+        onApplyImportPlan={handleApplyImportPlan}
+      />
+      <DuplicateCleanupModal
+        open={duplicateCleanupOpen}
+        onClose={() => setDuplicateCleanupOpen(false)}
+        entries={entries}
+        ratingFormat={userSettings.ratingFormat}
+        onApplyImportPlan={handleApplyImportPlan}
       />
       <SettingsModal
         open={settingsModalOpen}
@@ -939,6 +978,7 @@ export function App() {
           setAddModalInitialTab('import');
           setAddModalOpen(true);
         }}
+        onOpenDuplicateCleanup={() => setDuplicateCleanupOpen(true)}
         onReenrichMovies={() => void handleReenrichMovies()}
         onDeleteAllEntries={handleDeleteAllEntries}
         onResetDemo={handleResetDemo}

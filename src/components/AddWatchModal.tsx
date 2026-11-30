@@ -3,7 +3,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type DragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
@@ -13,26 +12,23 @@ import {
   Pencil,
   PlusCircle,
   Search,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { timeStringToBucket } from '../lib/analytics';
-import {
-  annotateImportBatch,
-  MAX_IMPORT_FILES,
-  MAX_IMPORT_ROWS,
-  parseImportFile,
-} from '../lib/csvImport';
 import { bucketToDefaultTime, DEMO_MOVIE_CATALOG, SIM_DATE_ISO } from '../lib/demoData';
-import { formatRatingShort, formatRatingValue, type RatingFormat } from '../lib/settings';
+import { formatRatingValue, type RatingFormat } from '../lib/settings';
 import { enrichMovieViaProxy, isSupabaseConfigured, searchTmdbViaProxy } from '../lib/supabase';
 import type {
-  ParsedImportRow,
+  ApplyImportPlanResult,
+  ImportCommitPlan,
+  MovieRecord,
   TimeOfDayBucket,
+  TmdbBatchStats,
   TmdbSearchResult,
   WatchEntry,
 } from '../types/cinelog';
+import { ImportWizard } from './ImportWizard';
 import { useModalA11y } from './useModalA11y';
 
 export interface AddWatchPayload {
@@ -58,11 +54,15 @@ interface AddWatchModalProps {
   initialTab?: 'manual' | 'import';
   ratingFormat?: RatingFormat;
   existingEntries?: WatchEntry[];
-  onConfirmImport?: (
-    rows: ParsedImportRow[],
-    replaceDemo: boolean,
-    onProgress?: (done: number, total: number) => void
-  ) => Promise<void>;
+  onApplyImportPlan?: (
+    plan: ImportCommitPlan,
+    moviesById: Map<string, MovieRecord>,
+    options?: {
+      replaceDemo?: boolean;
+      tmdbStats?: TmdbBatchStats;
+      onProgress?: (done: number, total: number) => void;
+    }
+  ) => Promise<ApplyImportPlanResult>;
 }
 
 type BucketOption = 'none' | '0' | '1' | '2' | '3';
@@ -77,7 +77,7 @@ export function AddWatchModal({
   initialTab = 'manual',
   ratingFormat = 'stars-5',
   existingEntries = [],
-  onConfirmImport,
+  onApplyImportPlan,
 }: AddWatchModalProps) {
   const isEditing = Boolean(initialEntry);
   const [activeTab, setActiveTab] = useState<ModalTab>(initialTab);
@@ -105,16 +105,9 @@ export function AddWatchModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const titleInputRef = useRef<HTMLInputElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const [dragging, setDragging] = useState(false);
-  const [importRows, setImportRows] = useState<ParsedImportRow[]>([]);
-  const [fileLabels, setFileLabels] = useState<string[]>([]);
-  const [replaceDemo, setReplaceDemo] = useState(true);
-  const [parsing, setParsing] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [wizardBusy, setWizardBusy] = useState(false);
 
-  const busy = submitting || importing;
+  const busy = submitting || wizardBusy;
 
   const handleCloseAttempt = useCallback(() => {
     if (suggestions.length > 0) {
@@ -138,13 +131,7 @@ export function AddWatchModal({
     setErrorMsg(null);
     setSuggestions([]);
     setActiveSuggestionIdx(-1);
-    setImportRows([]);
-    setFileLabels([]);
-    setImportProgress(null);
-    setDragging(false);
-    setParsing(false);
-    setImporting(false);
-    setReplaceDemo(true);
+    setWizardBusy(false);
 
     if (initialEntry) {
       setTitle(initialEntry.title);
@@ -237,16 +224,8 @@ export function AddWatchModal({
 
   if (!open) return null;
 
-  const isImportMode = !isEditing && Boolean(onConfirmImport) && activeTab === 'import';
-  const hasImportRows = importRows.length > 0;
-  const newRowsCount = importRows.filter((r) => !r.isDuplicate).length;
-  const duplicateCount = importRows.filter((r) => r.isDuplicate).length;
-  const autoRewatchCount = importRows.filter((r) => !r.isDuplicate && r.autoRewatchDetected).length;
-  const withoutTimeCount = importRows.filter((r) => !r.isDuplicate && !r.watchedTime).length;
-
-  const canSave = isImportMode
-    ? !busy && !parsing && hasImportRows && newRowsCount > 0
-    : !busy && !parsing;
+  const isImportMode = !isEditing && Boolean(onApplyImportPlan) && activeTab === 'import';
+  const canSave = !busy;
 
   const handleSelectSuggestion = async (item: TmdbSearchResult) => {
     setTitle(item.title);
@@ -304,63 +283,6 @@ export function AddWatchModal({
     }
   };
 
-  const processFiles = async (files: File[]) => {
-    if (!files.length) return;
-    if (files.length > MAX_IMPORT_FILES) {
-      setErrorMsg(`Слишком много файлов за раз (максимум ${MAX_IMPORT_FILES}).`);
-      return;
-    }
-    setParsing(true);
-    setErrorMsg(null);
-
-    try {
-      const allParsed: ParsedImportRow[] = [];
-      const names: string[] = [];
-
-      for (const file of files) {
-        const parsed = await parseImportFile(file);
-        if (parsed.length > 0) {
-          allParsed.push(...parsed);
-          names.push(file.name);
-        }
-        if (allParsed.length > MAX_IMPORT_ROWS) {
-          throw new Error(`Слишком много записей в импорте (максимум ${MAX_IMPORT_ROWS} строк).`);
-        }
-      }
-
-      if (allParsed.length === 0) {
-        setErrorMsg(
-          'Не удалось распознать фильмы в выбранных файлах. Поддерживаются CSV (Letterboxd / IMDb), .txt и .json.'
-        );
-        setImportRows([]);
-        setFileLabels([]);
-        return;
-      }
-
-      const baseline = isDemoMode && replaceDemo ? [] : existingEntries;
-      setImportRows(annotateImportBatch(allParsed, baseline));
-      setFileLabels(names);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Ошибка чтения файла.');
-    } finally {
-      setParsing(false);
-    }
-  };
-
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragging(false);
-    if (busy || parsing) return;
-    void processFiles(Array.from(e.dataTransfer.files));
-  };
-
-  const clearImport = () => {
-    setImportRows([]);
-    setFileLabels([]);
-    setImportProgress(null);
-    setErrorMsg(null);
-  };
-
   const resetManualFields = () => {
     setTitle('');
     setTmdbId(null);
@@ -398,63 +320,27 @@ export function AddWatchModal({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy || parsing) return;
+    if (busy || isImportMode) return;
 
-    if (!isImportMode) {
-      const cleanTitle = title.trim();
-      if (!cleanTitle) {
-        setErrorMsg('Введите название фильма.');
-        return;
-      }
-      setSubmitting(true);
-      setErrorMsg(null);
-      try {
-        await onSave(buildManualPayload(cleanTitle));
-        resetManualFields();
-        onClose();
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Не удалось сохранить просмотр.');
-      } finally {
-        setSubmitting(false);
-      }
+    const cleanTitle = title.trim();
+    if (!cleanTitle) {
+      setErrorMsg('Введите название фильма.');
       return;
     }
-
-    if (!hasImportRows) {
-      setErrorMsg('Сначала выберите или перетащите CSV, TXT или JSON файл.');
-      return;
-    }
-    if (newRowsCount === 0) {
-      setErrorMsg('Все записи из файла уже есть в журнале.');
-      return;
-    }
-
+    setSubmitting(true);
     setErrorMsg(null);
-    setImporting(true);
     try {
-      if (onConfirmImport) {
-        await onConfirmImport(importRows, isDemoMode && replaceDemo, (done, total) => {
-          setImportProgress({ done, total });
-        });
-      }
-      setImportRows([]);
-      setFileLabels([]);
-      setImportProgress(null);
+      await onSave(buildManualPayload(cleanTitle));
+      resetManualFields();
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Не удалось импортировать просмотры.');
+      setErrorMsg(err instanceof Error ? err.message : 'Не удалось сохранить просмотр.');
     } finally {
-      setImporting(false);
+      setSubmitting(false);
     }
   };
 
-  const submitButtonLabel = isEditing
-    ? 'Сохранить изменения'
-    : isImportMode
-      ? newRowsCount > 0
-        ? `Импортировать (${newRowsCount})`
-        : 'Импортировать'
-      : 'Сохранить просмотр';
+  const submitButtonLabel = isEditing ? 'Сохранить изменения' : 'Сохранить просмотр';
 
   return (
     <div
@@ -470,7 +356,7 @@ export function AddWatchModal({
         aria-labelledby="add-watch-modal-title"
         tabIndex={-1}
         className={`ui-modal-panel w-full ${
-          isImportMode && hasImportRows ? 'max-w-2xl' : 'max-w-lg'
+          isImportMode ? 'max-w-3xl' : 'max-w-lg'
         } rounded-2xl bg-card border border-lineStrong shadow-2xl overflow-hidden flex flex-col max-h-[calc(100vh-3.5rem)] transition-[max-width] duration-200 focus:outline-none`}
       >
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-line shrink-0">
@@ -496,7 +382,7 @@ export function AddWatchModal({
         </div>
 
         {/* Segmented Tab Bar separating Manual Entry vs File Import */}
-        {!isEditing && onConfirmImport && (
+        {!isEditing && onApplyImportPlan && (
           <div className="px-5 py-2.5 border-b border-line bg-canvas/40 shrink-0">
             <div
               role="tablist"
@@ -538,17 +424,25 @@ export function AddWatchModal({
                 }`}
               >
                 <Upload className="w-3.5 h-3.5 text-[#45d1c6]" aria-hidden="true" />
-                <span>
-                  Импорт файла{hasImportRows ? ` (${newRowsCount})` : ''}
-                </span>
+                <span>Импорт файла</span>
               </button>
             </div>
           </div>
         )}
 
+        {isImportMode && onApplyImportPlan ? (
+          <ImportWizard
+            isDemoMode={isDemoMode}
+            existingEntries={existingEntries}
+            ratingFormat={ratingFormat}
+            busy={busy}
+            onBusyChange={setWizardBusy}
+            onClose={onClose}
+            onApplyImportPlan={onApplyImportPlan}
+          />
+        ) : (
         <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0">
           <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5">
-            {!isImportMode ? (
               <div key="manual" className="ui-tab-panel space-y-3.5">
                 {/* Movie Title + Keyboard-Accessible TMDB Autocomplete */}
                 <div className="relative">
@@ -778,197 +672,6 @@ export function AddWatchModal({
                   />
                 </label>
               </div>
-            ) : (
-              /* Dedicated File Import Tab */
-              <div key="import" className="ui-tab-panel space-y-3">
-                <div
-                  role="button"
-                  tabIndex={0}
-                  aria-label="Загрузить файлы CSV, TXT или JSON для импорта"
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    if (!busy && !parsing) setDragging(true);
-                  }}
-                  onDragLeave={() => setDragging(false)}
-                  onDrop={handleDrop}
-                  onClick={() => {
-                    if (!busy && !parsing) fileInputRef.current?.click();
-                  }}
-                  onKeyDown={(e) => {
-                    if ((e.key === 'Enter' || e.key === ' ') && !busy && !parsing) {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  className={`rounded-xl border-2 border-dashed p-5 text-center cursor-pointer transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#45d1c6] ${
-                    dragging
-                      ? 'border-[#45d1c6] bg-[#45d1c6]/10'
-                      : 'border-lineStrong bg-canvas/60 hover:border-[#45d1c6]/60'
-                  }`}
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".csv,.txt,.json"
-                    multiple
-                    tabIndex={-1}
-                    className="hidden"
-                    onChange={(e) => {
-                      void processFiles(Array.from(e.target.files ?? []));
-                      e.target.value = '';
-                    }}
-                  />
-                  <div className="w-10 h-10 rounded-xl bg-cardElevated border border-line flex items-center justify-center mx-auto mb-2.5">
-                    {parsing ? (
-                      <Loader2 className="w-5 h-5 text-[#45d1c6] animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Upload className="w-5 h-5 text-[#45d1c6]" aria-hidden="true" />
-                    )}
-                  </div>
-                  <p className="text-xs font-medium text-white">
-                    Импорт CSV (Letterboxd / IMDb), .txt или .json
-                  </p>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Перетащите файлы сюда или нажмите для выбора с диска
-                  </p>
-                </div>
-
-                {importRows.length > 0 && (
-                  <div className="space-y-3">
-                    {isDemoMode && (
-                      <label className="flex items-center justify-between p-3 rounded-xl bg-canvas border border-line cursor-pointer text-xs focus-within:ring-2 focus-within:ring-[#45d1c6]">
-                        <div>
-                          <span className="font-medium text-slate-200 block">
-                            Заменить демо-данные на импортированный архив
-                          </span>
-                          <span className="text-xs text-slate-400">
-                            Скрывает учебные данные 2024–2026 и показывает только ваш архив
-                          </span>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={replaceDemo}
-                          onChange={(e) => {
-                            const next = e.target.checked;
-                            setReplaceDemo(next);
-                            const baseline = next ? [] : existingEntries;
-                            setImportRows((prev) => annotateImportBatch(prev, baseline));
-                          }}
-                          className="w-4 h-4 accent-[#45d1c6] cursor-pointer focus:outline-none"
-                        />
-                      </label>
-                    )}
-
-                    {/* Summary Badges + Clear */}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
-                        <span className="px-2 py-1 rounded-lg bg-cardElevated border border-line text-slate-200">
-                          Файлы: {fileLabels.join(', ')}
-                        </span>
-                        <span className="px-2 py-1 rounded-lg bg-[#45d1c6]/10 border border-[#45d1c6]/30 text-[#45d1c6]">
-                          К импорту: {newRowsCount}
-                        </span>
-                        {duplicateCount > 0 && (
-                          <span className="px-2 py-1 rounded-lg bg-cardElevated border border-line text-slate-300">
-                            Дубликатов пропущено: {duplicateCount}
-                          </span>
-                        )}
-                        {autoRewatchCount > 0 && (
-                          <span className="px-2 py-1 rounded-lg bg-[#d6b85a]/10 border border-[#d6b85a]/30 text-[#d6b85a]">
-                            ↺ Авто-пересмотров: {autoRewatchCount}
-                          </span>
-                        )}
-                        {withoutTimeCount > 0 && (
-                          <span className="px-2 py-1 rounded-lg bg-cardElevated border border-line text-slate-300">
-                            Без времени суток: {withoutTimeCount}
-                          </span>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={clearImport}
-                        className="inline-flex items-center gap-1 min-h-9 px-2.5 py-1 rounded-lg text-xs text-slate-300 hover:text-[#f06292] hover:bg-cardElevated transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f06292]"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Очистить</span>
-                      </button>
-                    </div>
-
-                    {/* Preview Table */}
-                    <div className="rounded-xl border border-line bg-canvas/50 overflow-hidden max-h-52 overflow-y-auto">
-                      <table className="w-full text-left border-collapse text-xs">
-                        <thead className="bg-cardElevated text-xs font-mono uppercase text-slate-300 sticky top-0">
-                          <tr>
-                            <th className="py-2 px-3">Фильм</th>
-                            <th className="py-2 px-3">Дата</th>
-                            <th className="py-2 px-3">Оценка</th>
-                            <th className="py-2 px-3">Статус</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-line/60">
-                          {importRows.slice(0, 50).map((r) => (
-                            <tr key={r.tempId} className={r.isDuplicate ? 'opacity-50' : ''}>
-                              <td className="py-2 px-3 text-slate-200">
-                                {r.title}{' '}
-                                {r.releaseYear && (
-                                  <span className="font-mono text-slate-400">
-                                    ({r.releaseYear})
-                                  </span>
-                                )}
-                              </td>
-                              <td className="py-2 px-3 font-mono text-slate-300">
-                                {r.watchedDate}
-                              </td>
-                              <td className="py-2 px-3 font-mono text-[#d6b85a]">
-                                {r.rating !== null ? formatRatingShort(r.rating, ratingFormat) : '—'}
-                              </td>
-                              <td className="py-2 px-3 font-mono text-xs">
-                                {r.isDuplicate ? (
-                                  <span className="text-slate-400">Дубликат</span>
-                                ) : r.isRewatch ? (
-                                  <span className="text-[#d6b85a]">↺ Пересмотр</span>
-                                ) : (
-                                  <span className="text-[#45d1c6]">Новый</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    {importRows.length > 50 && (
-                      <p className="text-xs font-mono text-slate-400">
-                        Показаны первые 50 из {importRows.length} строк.
-                      </p>
-                    )}
-
-                    {importProgress && (
-                      <div className="space-y-1.5">
-                        <div className="flex justify-between text-xs font-mono text-slate-300">
-                          <span>Обогащение метаданных через TMDB Edge Function...</span>
-                          <span>
-                            {importProgress.done} / {importProgress.total}
-                          </span>
-                        </div>
-                        <div className="h-1.5 rounded-full bg-canvas border border-line overflow-hidden">
-                          <div
-                            className="h-full bg-[#45d1c6] transition-all"
-                            style={{
-                              width: `${Math.round(
-                                (importProgress.done / Math.max(1, importProgress.total)) * 100
-                              )}%`,
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
 
             {errorMsg && (
               <div
@@ -1000,6 +703,7 @@ export function AddWatchModal({
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

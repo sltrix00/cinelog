@@ -1,4 +1,5 @@
 import type { WatchEntry } from '../types/cinelog';
+import { sourceToMask } from './watchLogCodec';
 
 function escapeCsvCell(value: string | number | boolean | null | undefined): string {
   if (value === null || value === undefined) return '';
@@ -43,6 +44,17 @@ export function serializeWatchEntriesToCsv(entries: WatchEntry[]): string {
   return [headers.join(','), ...rows].join('\r\n');
 }
 
+export function serializeWatchEntriesToJson(entries: WatchEntry[]): string {
+  const normalized = entries.map((entry) => ({
+    ...entry,
+    sources_mask:
+      typeof entry.sources_mask === 'number' && entry.sources_mask > 0
+        ? entry.sources_mask
+        : sourceToMask(entry.source),
+  }));
+  return JSON.stringify(normalized, null, 2);
+}
+
 function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -54,7 +66,7 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
 
 export function exportWatchEntriesAsJson(entries: WatchEntry[]): void {
   const dateStamp = new Date().toISOString().slice(0, 10);
-  const blob = new Blob([JSON.stringify(entries, null, 2)], { type: 'application/json' });
+  const blob = new Blob([serializeWatchEntriesToJson(entries)], { type: 'application/json' });
   triggerBlobDownload(blob, `cinelog-export-${dateStamp}.json`);
 }
 

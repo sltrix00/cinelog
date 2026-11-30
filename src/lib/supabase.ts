@@ -12,8 +12,9 @@ import {
 } from './authHelpers';
 import { extractEdgeFunctionErrorMessage } from './edgeFunctionError';
 import type {
+  ApplyImportPlanResult,
+  ImportCommitPlan,
   MovieRecord,
-  ParsedImportRow,
   ProfileRecord,
   ReenrichSummary,
   TmdbBatchStats,
@@ -28,6 +29,7 @@ import {
   isValidWatchLogId,
   minutesToTimeString,
   ratingToHalfStars,
+  sourceToMask,
   timeStringToMinutes,
 } from './watchLogCodec';
 
@@ -205,6 +207,7 @@ interface WatchEntryRow {
   rating: number | string | null;
   is_rewatch: boolean;
   source: WatchSource;
+  sources_mask?: number | null;
   runtime_minutes: number | null;
   runtime_override_minutes: number | null;
   genres: string[] | null;
@@ -235,6 +238,10 @@ function mapRowToWatchEntry(row: WatchEntryRow): WatchEntry {
     rating,
     is_rewatch: row.is_rewatch,
     source: row.source,
+    sources_mask:
+      typeof row.sources_mask === 'number' && row.sources_mask > 0
+        ? row.sources_mask
+        : sourceToMask(row.source),
     runtime_minutes: row.runtime_minutes,
     runtime_override_minutes: row.runtime_override_minutes,
     genres: row.genres ?? [],
@@ -362,6 +369,7 @@ export async function insertManualWatchLog(input: CreateWatchLogInput): Promise<
       rating_x2: ratingToHalfStars(input.rating),
       is_rewatch: input.isRewatch,
       source: 'manual',
+      sources_mask: sourceToMask('manual'),
       runtime_override_minutes: runtimeOverride,
     })
     .select('id')
@@ -526,181 +534,123 @@ export async function deleteAllWatchLogs(): Promise<void> {
   }
 }
 
-export interface BatchImportResult {
-  importedCount: number;
-  moviesResolved: number;
-  matchedMovies: number;
-  unmatchedMovies: number;
-  tmdbConfigured: boolean;
-  errorCode: string | null;
-  errorMessage: string | null;
-  unmatchedTitles: string[];
+export interface ResolveBatchMovieDescriptor {
+  title: string;
+  year: number | null;
+  tmdbId: number | null;
+  imdbId: string | null;
+  fallbackRuntimeMinutes: number | null;
+  fallbackGenres: string[];
+  fallbackDirectors: string[];
+  fallbackCountries: string[];
 }
 
-export async function batchUpsertImportedRows(
-  rows: ParsedImportRow[],
-  onProgress?: (processed: number, total: number) => void
-): Promise<BatchImportResult> {
+export async function resolveMoviesBatchViaProxy(
+  items: ResolveBatchMovieDescriptor[]
+): Promise<{ movies: MovieRecord[]; stats?: TmdbBatchStats }> {
   const client = requireClient();
-  const nonDuplicates = rows.filter((r) => !r.isDuplicate);
-  if (!nonDuplicates.length) {
-    return {
-      importedCount: 0,
-      moviesResolved: 0,
-      matchedMovies: 0,
-      unmatchedMovies: 0,
-      tmdbConfigured: true,
-      errorCode: null,
-      errorMessage: null,
-      unmatchedTitles: [],
-    };
-  }
-
-  // Deduplicate unique movie lookup descriptors across the import batch
-  const descriptorMap = new Map<
-    string,
-    {
-      title: string;
-      year: number | null;
-      tmdbId: number | null;
-      imdbId: string | null;
-      fallbackRuntimeMinutes: number | null;
-      fallbackGenres: string[];
-      fallbackDirectors: string[];
-      fallbackCountries: string[];
-    }
-  >();
-
-  const rowToDescriptorKey = (r: ParsedImportRow) =>
-    r.imdbId
-      ? `imdb:${r.imdbId}`
-      : r.tmdbId
-        ? `tmdb:${r.tmdbId}`
-        : `ty:${r.title.trim().toLowerCase()}:${r.releaseYear ?? 0}`;
-
-  for (const r of nonDuplicates) {
-    const key = rowToDescriptorKey(r);
-    if (!descriptorMap.has(key)) {
-      descriptorMap.set(key, {
-        title: r.title,
-        year: r.releaseYear,
-        tmdbId: r.tmdbId,
-        imdbId: r.imdbId,
-        fallbackRuntimeMinutes: r.runtimeMinutes,
-        fallbackGenres: r.genres,
-        fallbackDirectors: r.directors,
-        fallbackCountries: r.countries,
-      });
-    }
-  }
-
-  const descriptorKeys = Array.from(descriptorMap.keys());
-  const descriptorItems = Array.from(descriptorMap.values());
-  const resolvedMovieByKey = new Map<string, MovieRecord>();
-
-  let tmdbConfigured = true;
-  let errorCode: string | null = null;
-  let errorMessage: string | null = null;
-  const unmatchedTitles: string[] = [];
-
-  // Resolve movies in chunks of 40 via tmdb-proxy Edge Function
-  const CHUNK_SIZE = 40;
-  for (let i = 0; i < descriptorItems.length; i += CHUNK_SIZE) {
-    const chunkItems = descriptorItems.slice(i, i + CHUNK_SIZE);
-    const chunkKeys = descriptorKeys.slice(i, i + CHUNK_SIZE);
-    const { data, error, response } = await client.functions.invoke<{
-      movies: MovieRecord[];
-      stats?: TmdbBatchStats;
-    }>('tmdb-proxy', {
-      body: {
-        action: 'resolve_batch',
-        items: chunkItems,
-        language: 'ru-RU',
-      },
-    });
-    if (error || !data?.movies) {
-      const chunkStart = i + 1;
-      const chunkEnd = Math.min(i + chunkItems.length, descriptorItems.length);
-      const detail = error
-        ? await extractEdgeFunctionErrorMessage(
-            error,
-            'Ошибка обогащения метаданных при импорте.',
-            response
-          )
-        : 'Ошибка обогащения метаданных при импорте.';
-      throw new Error(`Ошибка на этапе ${chunkStart}–${chunkEnd} из ${descriptorItems.length}: ${detail}`);
-    }
-    data.movies.forEach((movie, idx) => {
-      resolvedMovieByKey.set(chunkKeys[idx], movie);
-    });
-    if (data.stats) {
-      if (!data.stats.tmdbConfigured) tmdbConfigured = false;
-      if (!errorCode && data.stats.errorCode) {
-        errorCode = data.stats.errorCode;
-        errorMessage = data.stats.errorMessage;
-      }
-      if (Array.isArray(data.stats.unmatchedTitles)) {
-        unmatchedTitles.push(...data.stats.unmatchedTitles);
-      }
-    }
-    onProgress?.(Math.min(i + chunkItems.length, descriptorItems.length), descriptorItems.length);
-  }
-
-  let matchedMovies = 0;
-  let unmatchedMovies = 0;
-  for (const movie of resolvedMovieByKey.values()) {
-    if (movie.tmdb_id !== null) matchedMovies += 1;
-    else unmatchedMovies += 1;
-  }
-
-  const { data: userData } = await client.auth.getUser();
-  if (!userData.user?.id) {
-    throw new Error('Пользователь не авторизован.');
-  }
-
-  const payload = nonDuplicates.map((r) => {
-    const movie = resolvedMovieByKey.get(rowToDescriptorKey(r));
-    if (!movie) {
-      throw new Error(`Не найден movie_id для фильма "${r.title}".`);
-    }
-    const runtimeOverride =
-      r.runtimeMinutes && r.runtimeMinutes !== movie.runtime_minutes ? r.runtimeMinutes : null;
-
-    return {
-      movie_id: movie.id,
-      watched_date: r.watchedDate,
-      watched_time_min: timeStringToMinutes(r.watchedTime),
-      rating_x2: ratingToHalfStars(r.rating),
-      is_rewatch: r.isRewatch,
-      source: r.source,
-      runtime_override_minutes: runtimeOverride,
-      import_key: r.importKey,
-    };
+  const { data, error, response } = await client.functions.invoke<{
+    movies: MovieRecord[];
+    stats?: TmdbBatchStats;
+  }>('tmdb-proxy', {
+    body: {
+      action: 'resolve_batch',
+      items,
+      language: 'ru-RU',
+    },
   });
 
-  // Batch upsert via SECURITY INVOKER RPC (supports partial unique index on user_id + import_key_hash)
-  const UPSERT_CHUNK = 200;
-  for (let i = 0; i < payload.length; i += UPSERT_CHUNK) {
-    const slice = payload.slice(i, i + UPSERT_CHUNK);
-    const { error } = await client.rpc('upsert_watch_logs', { p_rows: slice });
+  if (error || !data?.movies) {
+    const detail = error
+      ? await extractEdgeFunctionErrorMessage(
+          error,
+          'Ошибка обогащения метаданных при импорте.',
+          response
+        )
+      : 'Ошибка обогащения метаданных при импорте.';
+    const err = new Error(detail) as Error & { status?: number };
+    if (response?.status) err.status = response.status;
+    throw err;
+  }
+
+  return data;
+}
+
+const APPLY_PLAN_CHUNK_LIMIT = 400;
+
+export async function applyImportPlanToSupabase(
+  plan: ImportCommitPlan,
+  onProgress?: (done: number, total: number) => void
+): Promise<ApplyImportPlanResult> {
+  const client = requireClient();
+  const totalItems = plan.deletes.length + plan.updates.length + plan.inserts.length;
+  if (totalItems === 0) {
+    return { inserted: 0, updated: 0, deleted: 0 };
+  }
+
+  const runRpcPlan = async (subPlan: {
+    inserts: ImportCommitPlan['inserts'];
+    updates: ImportCommitPlan['updates'];
+    deletes: ImportCommitPlan['deletes'];
+  }): Promise<ApplyImportPlanResult> => {
+    const { data, error } = await client.rpc('apply_import_plan', { p_plan: subPlan });
     if (error) {
       if (error.code === '54000') {
         throw new Error('Превышен лимит записей (максимум 10 000 просмотров на аккаунт).');
       }
-      throw new Error(`Ошибка пакетного сохранения в Supabase: ${error.message}`);
+      throw new Error(`Ошибка сохранения изменений в Supabase: ${error.message}`);
     }
+    const res = (data ?? {}) as Partial<ApplyImportPlanResult>;
+    return {
+      inserted: typeof res.inserted === 'number' ? res.inserted : 0,
+      updated: typeof res.updated === 'number' ? res.updated : 0,
+      deleted: typeof res.deleted === 'number' ? res.deleted : 0,
+    };
+  };
+
+  if (
+    plan.deletes.length <= APPLY_PLAN_CHUNK_LIMIT &&
+    plan.updates.length <= APPLY_PLAN_CHUNK_LIMIT &&
+    plan.inserts.length <= APPLY_PLAN_CHUNK_LIMIT
+  ) {
+    const result = await runRpcPlan({
+      inserts: plan.inserts,
+      updates: plan.updates,
+      deletes: plan.deletes,
+    });
+    onProgress?.(totalItems, totalItems);
+    return result;
   }
 
-  return {
-    importedCount: payload.length,
-    moviesResolved: resolvedMovieByKey.size,
-    matchedMovies,
-    unmatchedMovies,
-    tmdbConfigured,
-    errorCode,
-    errorMessage,
-    unmatchedTitles,
-  };
+  // Execute in strict order: deletes -> updates -> inserts
+  const totals: ApplyImportPlanResult = { inserted: 0, updated: 0, deleted: 0 };
+  let done = 0;
+
+  for (let i = 0; i < plan.deletes.length; i += APPLY_PLAN_CHUNK_LIMIT) {
+    const chunk = plan.deletes.slice(i, i + APPLY_PLAN_CHUNK_LIMIT);
+    const res = await runRpcPlan({ inserts: [], updates: [], deletes: chunk });
+    totals.deleted += res.deleted;
+    done += chunk.length;
+    onProgress?.(done, totalItems);
+  }
+
+  for (let i = 0; i < plan.updates.length; i += APPLY_PLAN_CHUNK_LIMIT) {
+    const chunk = plan.updates.slice(i, i + APPLY_PLAN_CHUNK_LIMIT);
+    const res = await runRpcPlan({ inserts: [], updates: chunk, deletes: [] });
+    totals.updated += res.updated;
+    done += chunk.length;
+    onProgress?.(done, totalItems);
+  }
+
+  for (let i = 0; i < plan.inserts.length; i += APPLY_PLAN_CHUNK_LIMIT) {
+    const chunk = plan.inserts.slice(i, i + APPLY_PLAN_CHUNK_LIMIT);
+    const res = await runRpcPlan({ inserts: chunk, updates: [], deletes: [] });
+    totals.inserted += res.inserted;
+    done += chunk.length;
+    onProgress?.(done, totalItems);
+  }
+
+  return totals;
 }
 
 export async function reenrichUserMovies(

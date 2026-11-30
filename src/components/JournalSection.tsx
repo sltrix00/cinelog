@@ -30,6 +30,11 @@ import {
 } from '../lib/journalSelection';
 import { exportWatchEntriesAsJson } from '../lib/exportData';
 import { formatRatingShort, formatRatingValue, type RatingFormat } from '../lib/settings';
+import {
+  formatWatchSourceLabel,
+  formatWatchSourceShortLabel,
+  maskToSources,
+} from '../lib/watchLogCodec';
 import type { ReenrichSummary, WatchEntry, YearFilter } from '../types/cinelog';
 import { useModalA11y } from './useModalA11y';
 
@@ -798,6 +803,24 @@ export function JournalSection({
                               ↺
                             </span>
                           )}
+                          {(() => {
+                            const mergedSources = maskToSources(entry.sources_mask, entry.source);
+                            if (mergedSources.length <= 1) return null;
+                            const fullTooltip = `Объединённые источники: ${mergedSources
+                              .map(formatWatchSourceLabel)
+                              .join(', ')}`;
+                            const shortBadge = mergedSources
+                              .map(formatWatchSourceShortLabel)
+                              .join(' + ');
+                            return (
+                              <span
+                                title={fullTooltip}
+                                className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-[#45d1c6]/10 text-[#45d1c6] border border-[#45d1c6]/25"
+                              >
+                                {shortBadge}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </td>
                       <td className="py-3 px-4 hidden sm:table-cell text-slate-400">

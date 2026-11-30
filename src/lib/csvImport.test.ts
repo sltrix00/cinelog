@@ -1,75 +1,86 @@
 import { describe, expect, it } from 'vitest';
 import {
-  annotateImportBatch,
   normalizeDateString,
   parseCsvContent,
   parseJsonImport,
   parseRussianTxtDiary,
-  parsedRowsToLocalWatchEntries,
+  promoteWarningToRawRow,
   stripFormulaPrefix,
 } from './csvImport';
-import { computeTimeOfDayDistribution } from './analytics';
+import { serializeWatchEntriesToCsv, serializeWatchEntriesToJson } from './exportData';
 import type { WatchEntry } from '../types/cinelog';
 
 describe('Smart CSV & Diary Import Pipeline', () => {
-  it('parses Letterboxd diary CSV with quoted commas, half-stars, rewatch flag, and null watched_time', () => {
+  it('parses Letterboxd diary CSV with quoted commas, half-stars, loggedDate, rewatch flag, and null watched_time', () => {
     const csv = [
       'Date,Name,Year,Letterboxd URI,Rating,Rewatch,Tags,Watched Date',
       '2026-03-15,"Everything, Everywhere All at Once",2022,https://boxd.it/1,4.5,Yes,,2026-03-14',
       '2026-04-02,Dune: Part Two,2024,https://boxd.it/2,5,,imax,2026-04-02',
     ].join('\n');
 
-    const rows = parseCsvContent(csv);
-    expect(rows).toHaveLength(2);
-    expect(rows[0].source).toBe('csv_letterboxd');
-    expect(rows[0].title).toBe('Everything, Everywhere All at Once');
-    expect(rows[0].releaseYear).toBe(2022);
-    expect(rows[0].watchedDate).toBe('2026-03-14');
-    expect(rows[0].watchedTime).toBeNull();
-    expect(rows[0].rating).toBe(4.5);
-    expect(rows[0].isRewatch).toBe(true);
+    const res = parseCsvContent(csv, { fileId: 'f1', fileName: 'diary.csv' });
+    expect(res.fileSubtype).toBe('letterboxd_diary');
+    expect(res.warnings).toHaveLength(0);
+    expect(res.rows).toHaveLength(2);
 
-    expect(rows[1].isRewatch).toBe(false);
-    expect(rows[1].rating).toBe(5);
+    expect(res.rows[0].source).toBe('csv_letterboxd');
+    expect(res.rows[0].datePrecision).toBe('exact_watch_date');
+    expect(res.rows[0].title).toBe('Everything, Everywhere All at Once');
+    expect(res.rows[0].releaseYear).toBe(2022);
+    expect(res.rows[0].watchedDate).toBe('2026-03-14');
+    expect(res.rows[0].loggedDate).toBe('2026-03-15');
+    expect(res.rows[0].watchedTime).toBeNull();
+    expect(res.rows[0].rating).toBe(4.5);
+    expect(res.rows[0].explicitRewatch).toBe(true);
+    expect(res.rows[0].fileId).toBe('f1');
+    expect(res.rows[0].fileName).toBe('diary.csv');
+
+    expect(res.rows[1].explicitRewatch).toBe(false);
+    expect(res.rows[1].rating).toBe(5);
   });
 
-  it('parses IMDb ratings CSV, scales 10-point scores to 5-star half steps, and extracts metadata', () => {
-    const csv = [
-      'Const,Your Rating,Date Rated,Title,URL,Title Type,IMDb Rating,Runtime (mins),Year,Genres,Num Votes,Release Date,Directors',
-      'tt0816692,9,2026-02-11,Interstellar,https://www.imdb.com/title/tt0816692/,movie,8.7,169,2014,"Adventure, Drama, Sci-Fi",2000000,2014-11-07,Christopher Nolan',
+  it('detects Letterboxd ratings.csv and watched.csv subtypes with proper datePrecision', () => {
+    const ratingsCsv = [
+      'Date,Name,Year,Letterboxd URI,Rating',
+      '2026-03-15,Poor Things,2023,https://boxd.it/1,4.5',
     ].join('\n');
+    const ratingsRes = parseCsvContent(ratingsCsv, { fileName: 'ratings.csv' });
+    expect(ratingsRes.fileSubtype).toBe('letterboxd_ratings');
+    expect(ratingsRes.rows[0].datePrecision).toBe('rated_date');
+    expect(ratingsRes.rows[0].loggedDate).toBe('2026-03-15');
 
-    const rows = parseCsvContent(csv);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].source).toBe('csv_imdb');
-    expect(rows[0].imdbId).toBe('tt0816692');
-    expect(rows[0].rating).toBe(4.5); // 9 / 2 = 4.5
-    expect(rows[0].runtimeMinutes).toBe(169);
-    expect(rows[0].genres).toEqual(['Adventure', 'Drama', 'Sci-Fi']);
-    expect(rows[0].directors).toEqual(['Christopher Nolan']);
-    expect(rows[0].watchedTime).toBeNull();
+    const watchedCsv = [
+      'Date,Name,Year,Letterboxd URI',
+      '2026-03-15,Poor Things,2023,https://boxd.it/1',
+    ].join('\n');
+    const watchedRes = parseCsvContent(watchedCsv, { fileName: 'watched.csv' });
+    expect(watchedRes.fileSubtype).toBe('letterboxd_watched');
+    expect(watchedRes.rows[0].datePrecision).toBe('logged_date');
+    expect(watchedRes.rows[0].loggedDate).toBe('2026-03-15');
   });
 
-  it('imports only Movie entries from IMDb CSV and skips TV Series, TV Episodes, Shorts, Videos, TV Movies, and Music Videos', () => {
+  it('parses IMDb ratings CSV, scales 10-point scores, extracts originalTitleHint, and counts skipped non-movies', () => {
     const csv = [
       'Const,Your Rating,Date Rated,Title,Original Title,URL,Title Type,IMDb Rating,Runtime (mins),Year,Genres,Num Votes,Release Date,Directors',
-      'tt0780536,7,2026-11-22,"In Bruges","In Bruges",https://www.imdb.com/title/tt0780536,Movie,7.9,107,2008,"Crime, Drama, Comedy, Thriller",501429,"2008-02-29","Martin McDonagh"',
+      'tt0816692,9,2026-02-11,Интерстеллар,Interstellar,https://www.imdb.com/title/tt0816692/,movie,8.7,169,2014,"Adventure, Drama, Sci-Fi",2000000,2014-11-07,Christopher Nolan',
       'tt6267510,8,2026-11-21,"Silicon Valley: The Keenan Vortex","Silicon Valley: The Keenan Vortex",https://www.imdb.com/title/tt6267510,TV Episode,7.9,28,2017,"Comedy",1647,"2017-06-11","Jamie Babbit"',
       'tt1865718,10,2026-10-10,"Gravity Falls","Gravity Falls",https://www.imdb.com/title/tt1865718,TV Series,8.9,23,2012,"Animation, Comedy",187999,"2012-06-15",',
-      'tt32172972,6,2026-07-12,"The Two Mischievous","Les Deux Espiègles",https://www.imdb.com/title/tt32172972,Short,5.4,1,1878,"Animation, Short",193,"1878","Émile Reynaud"',
-      'tt1610301,5,2026-05-31,"Barbie in a Mermaid Tale","Barbie in a Mermaid Tale",https://www.imdb.com/title/tt1610301,Video,6.6,75,2010,"Animation, Family, Fantasy",5751,"2010-03-09","Adam Wood"',
-      'tt1857596,7,2026-03-04,"iParty with Victorious","iParty with Victorious",https://www.imdb.com/title/tt1857596,TV Movie,7.4,70,2011,"Comedy, Family",2135,"2011-06-11","Steve Hoefer,Bruce Leddy"',
-      'tt3293194,10,2026-02-18,"Cinnamon Chasers: Luv Deluxe","Cinnamon Chasers: Luv Deluxe",https://www.imdb.com/title/tt3293194,Music Video,8.8,,2009,"Drama, Music",55,"2009-09-12","Saman Kesh"',
-      'tt0325980,7,2026-11-10,"Pirates of the Caribbean: The Curse of the Black Pearl","Pirates of the Caribbean: The Curse of the Black Pearl",https://www.imdb.com/title/tt0325980,movie,8.1,143,2003,"Fantasy, Action, Adventure",1354693,"2003-07-09","Gore Verbinski"',
     ].join('\n');
 
-    const rows = parseCsvContent(csv);
-    expect(rows).toHaveLength(2);
-    expect(rows.map((r) => r.title)).toEqual([
-      'In Bruges',
-      'Pirates of the Caribbean: The Curse of the Black Pearl',
-    ]);
-    expect(rows.map((r) => r.imdbId)).toEqual(['tt0780536', 'tt0325980']);
+    const res = parseCsvContent(csv, { fileName: 'ratings-imdb.csv' });
+    expect(res.fileSubtype).toBe('imdb_ratings');
+    expect(res.skippedNonMoviesCount).toBe(2);
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0].source).toBe('csv_imdb');
+    expect(res.rows[0].datePrecision).toBe('rated_date');
+    expect(res.rows[0].imdbId).toBe('tt0816692');
+    expect(res.rows[0].title).toBe('Интерстеллар');
+    expect(res.rows[0].originalTitleHint).toBe('Interstellar');
+    expect(res.rows[0].rating).toBe(4.5);
+    expect(res.rows[0].runtimeMinutes).toBe(169);
+    expect(res.rows[0].genres).toEqual(['Adventure', 'Drama', 'Sci-Fi']);
+    expect(res.rows[0].directors).toEqual(['Christopher Nolan']);
+    expect(res.rows[0].watchedTime).toBeNull();
   });
 
   it('parses Russian .txt film diary with timestamps, range ratings, and rewatch flags', () => {
@@ -79,101 +90,101 @@ describe('Smart CSV & Diary Import Pipeline', () => {
       '2. The Matrix (1999) - 03:00 3 января (7-8/10) 🔁 Пересмотрел.',
     ].join('\n');
 
-    const rows = parseRussianTxtDiary(txt);
-    expect(rows).toHaveLength(2);
-    expect(rows[0].watchedDate).toBe('2024-01-05');
-    expect(rows[0].watchedTime).toBe('23:30:00');
-    expect(rows[0].rating).toBe(4.5); // 8.5 / 2 = 4.25 -> 4.5
-    expect(rows[0].isRewatch).toBe(false);
+    const res = parseRussianTxtDiary(txt, { fileName: '2024.txt' });
+    expect(res.fileSubtype).toBe('txt_diary');
+    expect(res.rows).toHaveLength(2);
+    expect(res.rows[0].watchedDate).toBe('2024-01-05');
+    expect(res.rows[0].watchedTime).toBe('23:30:00');
+    expect(res.rows[0].datePrecision).toBe('exact_watch_time');
+    expect(res.rows[0].rating).toBe(4.5);
+    expect(res.rows[0].explicitRewatch).toBe(false);
 
-    expect(rows[1].watchedDate).toBe('2024-01-03');
-    expect(rows[1].watchedTime).toBe('03:00:00');
-    expect(rows[1].rating).toBe(4); // avg 7.5 / 2 = 3.75 -> 4.0
-    expect(rows[1].isRewatch).toBe(true);
+    expect(res.rows[1].watchedDate).toBe('2024-01-03');
+    expect(res.rows[1].watchedTime).toBe('03:00:00');
+    expect(res.rows[1].rating).toBe(4);
+    expect(res.rows[1].explicitRewatch).toBe(true);
   });
 
-  it('detects duplicates on same date and auto-flags rewatches on later dates', () => {
-    const existing: WatchEntry[] = [
-      {
-        id: 'old-1',
-        movie_id: 'm1',
-        tmdb_id: null,
-        imdb_id: null,
-        title: 'Arrival',
-        original_title: null,
-        release_year: 2016,
-        watched_date: '2025-05-10',
-        watched_time: null,
-        rating: 4.5,
-        is_rewatch: false,
-        source: 'csv_letterboxd',
-        runtime_minutes: 116,
-        runtime_override_minutes: null,
-        genres: [],
-        directors: [],
-        countries: [],
-        poster_url: null,
-        import_key: null,
-        created_at: '2025-05-10T00:00:00Z',
-      },
-    ];
-
+  it('sends rows with missing or invalid dates to warnings instead of silently substituting today/Jan-1', () => {
     const csv = [
       'Name,Year,Watched Date,Rating',
-      'Arrival,2016,2025-05-10,4.5', // exact duplicate -> skip
-      'Arrival,2016,2026-06-01,5.0', // later date -> auto rewatch!
+      'No Date Movie,2024,,4.0',
+      'Bad Date Movie,2024,2026-02-31,4.5',
+      'Good Movie,2024,2026-03-01,5.0',
     ].join('\n');
+    const csvRes = parseCsvContent(csv, { fileName: 'diary.csv' });
+    expect(csvRes.rows).toHaveLength(1);
+    expect(csvRes.warnings).toHaveLength(2);
+    expect(csvRes.warnings[0].reason).toBe('missing_date');
+    expect(csvRes.warnings[1].reason).toBe('invalid_date');
 
-    const annotated = annotateImportBatch(parseCsvContent(csv), existing);
-    expect(annotated[0].isDuplicate).toBe(true);
-    expect(annotated[1].isDuplicate).toBe(false);
-    expect(annotated[1].isRewatch).toBe(true);
-    expect(annotated[1].autoRewatchDetected).toBe(true);
+    const fixed = promoteWarningToRawRow(csvRes.warnings[0], '2026-03-02');
+    expect(fixed).not.toBeNull();
+    expect(fixed?.watchedDate).toBe('2026-03-02');
 
-    // Date-only CSV entries yield honest empty state for Time of Day chart
-    const localEntries = parsedRowsToLocalWatchEntries(annotated);
-    expect(localEntries).toHaveLength(1);
-    const tod = computeTimeOfDayDistribution(localEntries, 2026);
-    expect(tod.hasTimeData).toBe(false);
+    const txt = [
+      'Просмотренные фильмы 2025',
+      '1. Broken Date Film (2024) - без даты (8/10)',
+      '2. Invalid Cal Film (2024) - 30 февраля (7/10)',
+    ].join('\n');
+    const txtRes = parseRussianTxtDiary(txt);
+    expect(txtRes.rows).toHaveLength(0);
+    expect(txtRes.warnings).toHaveLength(2);
+
+    const jsonRes = parseJsonImport(
+      JSON.stringify([{ title: 'Missing Date Json', release_year: 2023 }])
+    );
+    expect(jsonRes.rows).toHaveLength(0);
+    expect(jsonRes.warnings).toHaveLength(1);
+    expect(jsonRes.warnings[0].reason).toBe('missing_date');
   });
 
-  it('deduplicates re-imports against existing entries using original_title when TMDB localized title', () => {
-    const existing: WatchEntry[] = [
+  it('round-trips Cinelog CSV and Cinelog JSON including WatchedTime, semicolon arrays, and sources_mask', () => {
+    const entries: WatchEntry[] = [
       {
-        id: 'old-localized-1',
-        movie_id: 'm-poor-things',
-        tmdb_id: 792307,
-        imdb_id: null,
-        title: 'Бедные-несчастные',
-        original_title: 'Poor Things',
-        release_year: 2023,
-        watched_date: '2024-03-10',
-        watched_time: '21:00:00',
+        id: '10',
+        movie_id: 'm-1',
+        tmdb_id: 27205,
+        imdb_id: 'tt1375666',
+        title: 'Начало',
+        original_title: 'Inception',
+        release_year: 2010,
+        watched_date: '2026-03-14',
+        watched_time: '21:45:00',
         rating: 4.5,
-        is_rewatch: false,
-        source: 'txt_diary',
-        runtime_minutes: 141,
+        is_rewatch: true,
+        source: 'manual',
+        sources_mask: 1 | 2 | 16,
+        runtime_minutes: 148,
         runtime_override_minutes: null,
-        genres: ['Комедия', 'Драма'],
-        directors: ['Yorgos Lanthimos'],
-        countries: ['Великобритания'],
+        genres: ['Фантастика', 'Боевик'],
+        directors: ['Кристофер Нолан'],
+        countries: ['США', 'Великобритания'],
         poster_url: null,
-        import_key: 'txt_diary:poor things:2023:2024-03-10:1',
-        created_at: '2024-03-10T21:00:00Z',
+        import_key: 'canon:m-1:2026-03-14:0',
+        created_at: '2026-03-14T21:45:00Z',
       },
     ];
 
-    const txt = [
-      'Просмотренные фильмы 2024',
-      '1. Poor things (2023) - 21:00 10 марта (9/10)',
-      '2. Poor things (2023) - 20:00 15 мая (9/10)',
-    ].join('\n');
+    const exportedCsv = serializeWatchEntriesToCsv(entries);
+    const csvParsed = parseCsvContent(exportedCsv, { fileName: 'cinelog-export.csv' });
+    expect(csvParsed.fileSubtype).toBe('cinelog_csv');
+    expect(csvParsed.warnings).toHaveLength(0);
+    expect(csvParsed.rows).toHaveLength(1);
+    expect(csvParsed.rows[0].watchedDate).toBe('2026-03-14');
+    expect(csvParsed.rows[0].watchedTime).toBe('21:45:00');
+    expect(csvParsed.rows[0].runtimeMinutes).toBe(148);
+    expect(csvParsed.rows[0].genres).toEqual(['Фантастика', 'Боевик']);
+    expect(csvParsed.rows[0].countries).toEqual(['США', 'Великобритания']);
+    expect(csvParsed.rows[0].explicitRewatch).toBe(true);
 
-    const annotated = annotateImportBatch(parseRussianTxtDiary(txt), existing);
-    expect(annotated[0].isDuplicate).toBe(true);
-    expect(annotated[1].isDuplicate).toBe(false);
-    expect(annotated[1].isRewatch).toBe(true);
-    expect(annotated[1].autoRewatchDetected).toBe(true);
+    const exportedJson = serializeWatchEntriesToJson(entries);
+    const jsonParsed = parseJsonImport(exportedJson, { fileName: 'cinelog-export.json' });
+    expect(jsonParsed.fileSubtype).toBe('cinelog_json');
+    expect(jsonParsed.rows).toHaveLength(1);
+    expect(jsonParsed.rows[0].sourcesMask).toBe(19);
+    expect(jsonParsed.rows[0].originalTitleHint).toBe('Inception');
+    expect(jsonParsed.rows[0].tmdbId).toBe(27205);
   });
 
   it('handles prototype-like CSV header names safely without Object.prototype pollution', () => {
@@ -182,10 +193,10 @@ describe('Smart CSV & Diary Import Pipeline', () => {
       'Inception,2010,2026-05-01,polluted,bad,override',
     ].join('\n');
 
-    const rows = parseCsvContent(csv);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].title).toBe('Inception');
-    expect(rows[0].releaseYear).toBe(2010);
+    const res = parseCsvContent(csv);
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0].title).toBe('Inception');
+    expect(res.rows[0].releaseYear).toBe(2010);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 
@@ -220,28 +231,32 @@ describe('Smart CSV & Diary Import Pipeline', () => {
       },
     ]);
 
-    const rows = parseJsonImport(json);
-    expect(rows).toHaveLength(2);
-    expect(rows[0].title).toBe('Valid Movie');
-    expect(rows[0].watchedTime).toBeNull();
-    expect(rows[0].source).toBe('csv_letterboxd');
-    expect(rows[0].tmdbId).toBeNull();
-    expect(rows[0].imdbId).toBeNull();
-    expect(rows[0].runtimeMinutes).toBeNull();
+    const res = parseJsonImport(json);
+    expect(res.rows).toHaveLength(2);
+    expect(res.rows[0].title).toBe('Valid Movie');
+    expect(res.rows[0].watchedTime).toBeNull();
+    expect(res.rows[0].source).toBe('csv_letterboxd');
+    expect(res.rows[0].tmdbId).toBeNull();
+    expect(res.rows[0].imdbId).toBeNull();
+    expect(res.rows[0].runtimeMinutes).toBeNull();
 
-    expect(rows[1].title).toBe('Good Entry');
-    expect(rows[1].watchedTime).toBe('21:15:00');
-    expect(rows[1].source).toBe('extension');
-    expect(rows[1].tmdbId).toBe(603);
-    expect(rows[1].imdbId).toBe('tt0133093');
-    expect(rows[1].runtimeMinutes).toBe(136);
+    expect(res.rows[1].title).toBe('Good Entry');
+    expect(res.rows[1].watchedTime).toBe('21:15:00');
+    expect(res.rows[1].source).toBe('extension');
+    expect(res.rows[1].tmdbId).toBe(603);
+    expect(res.rows[1].imdbId).toBe('tt0133093');
+    expect(res.rows[1].runtimeMinutes).toBe(136);
   });
 
   it('neutralizes spreadsheet formula injection prefixes while preserving legitimate titles', () => {
     expect(stripFormulaPrefix('=CMD("calc")')).toBe('CMD("calc")');
     expect(stripFormulaPrefix('@SUM(A1:A2)')).toBe('SUM(A1:A2)');
-    expect(stripFormulaPrefix('+HYPERLINK("https://evil.example")')).toBe('HYPERLINK("https://evil.example")');
-    expect(stripFormulaPrefix('-IMPORTXML("https://evil.example","//a")')).toBe('IMPORTXML("https://evil.example","//a")');
+    expect(stripFormulaPrefix('+HYPERLINK("https://evil.example")')).toBe(
+      'HYPERLINK("https://evil.example")'
+    );
+    expect(stripFormulaPrefix('-IMPORTXML("https://evil.example","//a")')).toBe(
+      'IMPORTXML("https://evil.example","//a")'
+    );
     expect(stripFormulaPrefix('8½')).toBe('8½');
     expect(stripFormulaPrefix('13-й район')).toBe('13-й район');
     expect(stripFormulaPrefix('+1')).toBe('+1');
@@ -250,13 +265,13 @@ describe('Smart CSV & Diary Import Pipeline', () => {
       'Name,Year,Watched Date,Directors,Genres',
       '"=CMD(""calc"")",2024,2026-05-01,"@Director","+Drama"',
     ].join('\n');
-    const csvRows = parseCsvContent(csv);
-    expect(csvRows).toHaveLength(1);
-    expect(csvRows[0].title).toBe('CMD("calc")');
-    expect(csvRows[0].directors).toEqual(['Director']);
-    expect(csvRows[0].genres).toEqual(['Drama']);
+    const csvRes = parseCsvContent(csv);
+    expect(csvRes.rows).toHaveLength(1);
+    expect(csvRes.rows[0].title).toBe('CMD("calc")');
+    expect(csvRes.rows[0].directors).toEqual(['Director']);
+    expect(csvRes.rows[0].genres).toEqual(['Drama']);
 
-    const jsonRows = parseJsonImport(
+    const jsonRes = parseJsonImport(
       JSON.stringify([
         {
           title: '===HYPERLINK("https://evil.example")',
@@ -265,8 +280,8 @@ describe('Smart CSV & Diary Import Pipeline', () => {
         },
       ])
     );
-    expect(jsonRows).toHaveLength(1);
-    expect(jsonRows[0].title).toBe('HYPERLINK("https://evil.example")');
-    expect(jsonRows[0].directors).toEqual(['Author']);
+    expect(jsonRes.rows).toHaveLength(1);
+    expect(jsonRes.rows[0].title).toBe('HYPERLINK("https://evil.example")');
+    expect(jsonRes.rows[0].directors).toEqual(['Author']);
   });
 });

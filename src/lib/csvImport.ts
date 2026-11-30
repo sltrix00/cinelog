@@ -1,4 +1,12 @@
-import type { ParsedImportRow, WatchEntry, WatchSource } from '../types/cinelog';
+import type {
+  DatePrecision,
+  ImportFileSubtype,
+  ImportWarningRow,
+  ParseImportResult,
+  RawImportRow,
+  WatchSource,
+} from '../types/cinelog';
+import { mergeSourceMasks, sourceToMask } from './watchLogCodec';
 
 const MONTHS_RU_GEN: Record<string, number> = {
   'января': 0,
@@ -17,6 +25,7 @@ const MONTHS_RU_GEN: Record<string, number> = {
 
 export const MAX_IMPORT_ROWS = 10_000;
 export const MAX_IMPORT_FILES = 20;
+const MAX_IMPORT_FILE_BYTES = 15 * 1024 * 1024;
 
 const VALID_WATCH_SOURCES = new Set<WatchSource>([
   'manual',
@@ -26,17 +35,22 @@ const VALID_WATCH_SOURCES = new Set<WatchSource>([
   'txt_diary',
 ]);
 
-function makeTempId(): string {
+export interface ParseMeta {
+  fileId?: string;
+  fileName?: string;
+}
+
+function makeTempId(prefix = 'imp'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `imp-${crypto.randomUUID()}`;
+    return `${prefix}-${crypto.randomUUID()}`;
   }
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     const bytes = new Uint8Array(8);
     crypto.getRandomValues(bytes);
     const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    return `imp-${hex}`;
+    return `${prefix}-${hex}`;
   }
-  return `imp-${Date.now().toString(36)}`;
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function toIsoDate(year: number, monthIndex: number, day: number): string {
@@ -45,7 +59,7 @@ function toIsoDate(year: number, monthIndex: number, day: number): string {
   return `${year}-${m}-${d}`;
 }
 
-function isValidCalendarDate(year: number, month: number, day: number): boolean {
+export function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (year < 1888 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
     return false;
   }
@@ -115,7 +129,10 @@ export function normalizeDateString(raw?: string | null): string | null {
   return null;
 }
 
-export function normalizeFiveStarRating(raw: string | number | null | undefined, scaleHint: '5' | '10' | 'auto' = 'auto'): number | null {
+export function normalizeFiveStarRating(
+  raw: string | number | null | undefined,
+  scaleHint: '5' | '10' | 'auto' = 'auto'
+): number | null {
   if (raw === null || raw === undefined || raw === '') return null;
   const num = typeof raw === 'number' ? raw : Number.parseFloat(String(raw).replace(',', '.').trim());
   if (Number.isNaN(num) || num <= 0) return null;
@@ -126,6 +143,27 @@ export function normalizeFiveStarRating(raw: string | number | null | undefined,
   }
   const clamped = Math.min(5, Math.max(0.5, fiveStar));
   return Math.round(clamped * 2) / 2;
+}
+
+function parseValidYear(raw: unknown): number | null {
+  const n = Number.parseInt(String(raw ?? ''), 10);
+  return Number.isInteger(n) && n >= 1870 && n <= 2100 ? n : null;
+}
+
+function parseValidRuntime(raw: unknown): number | null {
+  const n = Number.parseInt(String(raw ?? ''), 10);
+  return Number.isInteger(n) && n >= 1 && n <= 1500 ? n : null;
+}
+
+function parseValidTmdbId(raw: unknown): number | null {
+  const n = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
+  return Number.isInteger(n) && n > 0 && n <= 2_147_483_647 ? n : null;
+}
+
+function parseValidImdbId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return /^tt\d{5,10}$/.test(trimmed) ? trimmed : null;
 }
 
 /**
@@ -171,12 +209,14 @@ export function parseCSVRecords(content: string): string[][] {
   return rows;
 }
 
-function splitMultiValue(raw?: string): string[] {
+function splitMultiValue(raw?: string, preferSemicolon = false): string[] {
   if (!raw) return [];
+  const delimiter = preferSemicolon || raw.includes(';') ? ';' : ',';
   return raw
-    .split(',')
+    .split(delimiter)
     .map((s) => stripFormulaPrefix(s))
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, 10);
 }
 
 export function detectCsvSource(headers: string[]): 'csv_letterboxd' | 'csv_imdb' {
@@ -187,9 +227,73 @@ export function detectCsvSource(headers: string[]): 'csv_letterboxd' | 'csv_imdb
   return 'csv_letterboxd';
 }
 
-export function parseCsvContent(content: string): ParsedImportRow[] {
+export function detectCsvSubtype(headers: string[]): ImportFileSubtype {
+  const set = new Set(headers.map((h) => h.toLowerCase().trim()));
+  if (set.has('const') || set.has('your rating') || set.has('date rated') || set.has('title type')) {
+    return 'imdb_ratings';
+  }
+  if (
+    set.has('watcheddate') ||
+    set.has('watchedtime') ||
+    set.has('runtimeminutes') ||
+    (set.has('watched_date') && (set.has('watched_time') || set.has('runtime_minutes')))
+  ) {
+    return 'cinelog_csv';
+  }
+  if (set.has('watched date')) {
+    return 'letterboxd_diary';
+  }
+  if (set.has('rating')) {
+    return 'letterboxd_ratings';
+  }
+  return 'letterboxd_watched';
+}
+
+function buildDateWarning(params: {
+  fileId: string;
+  fileName: string;
+  rowIndex: number;
+  fileSubtype: ImportFileSubtype;
+  source: WatchSource;
+  title: string;
+  originalTitleHint: string | null;
+  releaseYear: number | null;
+  rawDate: string;
+  watchedTime: string | null;
+  rating: number | null;
+  explicitRewatch: boolean;
+  imdbId: string | null;
+  tmdbId: number | null;
+  runtimeMinutes: number | null;
+  genres: string[];
+  directors: string[];
+  countries: string[];
+}): ImportWarningRow {
+  const hasRaw = params.rawDate.trim().length > 0;
+  return {
+    tempId: makeTempId('warn'),
+    ...params,
+    reason: hasRaw ? 'invalid_date' : 'missing_date',
+    message: hasRaw
+      ? `Некорректная дата «${params.rawDate.trim()}»`
+      : 'Отсутствует дата просмотра',
+  };
+}
+
+export function parseCsvContent(content: string, meta?: ParseMeta): ParseImportResult {
+  const fileId = meta?.fileId ?? makeTempId('file');
+  const fileName = meta?.fileName ?? 'import.csv';
   const matrix = parseCSVRecords(content);
-  if (matrix.length < 2) return [];
+  if (matrix.length < 2) {
+    return {
+      rows: [],
+      warnings: [],
+      skippedNonMoviesCount: 0,
+      fileId,
+      fileName,
+      fileSubtype: 'letterboxd_diary',
+    };
+  }
   if (matrix.length - 1 > MAX_IMPORT_ROWS) {
     throw new Error('Слишком много записей в файле (максимум 10 000 строк).');
   }
@@ -197,8 +301,11 @@ export function parseCsvContent(content: string): ParsedImportRow[] {
   const rawHeaders = matrix[0];
   const headers = rawHeaders.map((h) => h.toLowerCase().trim());
   const detectedSource = detectCsvSource(headers);
+  const fileSubtype = detectCsvSubtype(headers);
   const hasTitleTypeColumn = headers.includes('title type');
-  const parsed: ParsedImportRow[] = [];
+  const rows: RawImportRow[] = [];
+  const warnings: ImportWarningRow[] = [];
+  let skippedNonMoviesCount = 0;
 
   for (let r = 1; r < matrix.length; r++) {
     const cols = matrix[r];
@@ -210,82 +317,251 @@ export function parseCsvContent(content: string): ParsedImportRow[] {
     if (detectedSource === 'csv_imdb') {
       if (hasTitleTypeColumn) {
         const titleType = (row['title type'] ?? '').trim().toLowerCase();
-        if (titleType !== 'movie') continue;
+        if (titleType !== 'movie') {
+          skippedNonMoviesCount += 1;
+          continue;
+        }
       }
 
-      const title = stripFormulaPrefix(row['title'] || row['original title'] || '');
+      const title = stripFormulaPrefix(row['title'] || row['original title'] || '').slice(0, 500);
       if (!title) continue;
-      const imdbId = /^tt\d{5,10}$/.test(row['const'] ?? '') ? row['const'] : null;
-      const releaseYear = Number.parseInt(row['year'] ?? '', 10) || null;
+
+      const originalRaw = stripFormulaPrefix(row['original title'] || '').slice(0, 500);
+      const originalTitleHint = originalRaw && originalRaw !== title ? originalRaw : originalRaw || null;
+      const imdbId = parseValidImdbId(row['const']);
+      const releaseYear = parseValidYear(row['year']);
+      const rawDate = row['date rated'] || row['created'] || row['modified'] || '';
       const watchedDate =
         normalizeDateString(row['date rated']) ||
         normalizeDateString(row['created']) ||
-        normalizeDateString(row['modified']) ||
-        new Date().toISOString().slice(0, 10);
+        normalizeDateString(row['modified']);
       const rating = normalizeFiveStarRating(row['your rating'], '10');
-      const runtimeMinutes = Number.parseInt(row['runtime (mins)'] ?? '', 10) || null;
+      const runtimeMinutes = parseValidRuntime(row['runtime (mins)']);
+      const genres = splitMultiValue(row['genres']);
+      const directors = splitMultiValue(row['directors']);
 
-      parsed.push({
+      if (!watchedDate) {
+        warnings.push(
+          buildDateWarning({
+            fileId,
+            fileName,
+            rowIndex: r,
+            fileSubtype,
+            source: 'csv_imdb',
+            title,
+            originalTitleHint,
+            releaseYear,
+            rawDate,
+            watchedTime: null,
+            rating,
+            explicitRewatch: false,
+            imdbId,
+            tmdbId: null,
+            runtimeMinutes,
+            genres,
+            directors,
+            countries: [],
+          })
+        );
+        continue;
+      }
+
+      rows.push({
         tempId: makeTempId(),
+        fileId,
+        fileName,
+        rowIndex: r,
+        fileSubtype,
+        datePrecision: 'rated_date',
+        source: 'csv_imdb',
+        sourcesMask: sourceToMask('csv_imdb'),
         title,
+        originalTitleHint,
         releaseYear,
         watchedDate,
-        watchedTime: null, // CSV imports intentionally preserve null time
+        loggedDate: watchedDate,
+        watchedTime: null,
         rating,
-        isRewatch: false,
-        source: 'csv_imdb',
+        explicitRewatch: false,
         imdbId,
         tmdbId: null,
         runtimeMinutes,
-        genres: splitMultiValue(row['genres']),
-        directors: splitMultiValue(row['directors']),
+        genres,
+        directors,
         countries: [],
-        importKey: '',
-        isDuplicate: false,
-        autoRewatchDetected: false,
       });
       continue;
     }
 
-    // Letterboxd / generic CSV
-    const title = stripFormulaPrefix(row['name'] || row['title'] || row['movie'] || '');
+    if (fileSubtype === 'cinelog_csv') {
+      const title = stripFormulaPrefix(row['title'] || row['name'] || row['movie'] || '').slice(0, 500);
+      if (!title) continue;
+
+      const releaseYear = parseValidYear(row['year'] || row['release_year'] || row['movieyear']);
+      const rawDate = row['watcheddate'] || row['watched_date'] || row['watched date'] || row['date'] || '';
+      const watchedDate = normalizeDateString(rawDate);
+      const watchedTime = normalizeTimeString(row['watchedtime'] || row['watched_time'] || row['time'] || '');
+      const rating = normalizeFiveStarRating(row['rating'], 'auto');
+      const rwRaw = (row['rewatch'] || row['rewatched'] || row['is_rewatch'] || '').trim().toLowerCase();
+      const explicitRewatch = rwRaw === 'yes' || rwRaw === 'true' || rwRaw === '1';
+      const rawSource = (row['source'] || '').trim() as WatchSource;
+      const source: WatchSource = VALID_WATCH_SOURCES.has(rawSource) ? rawSource : 'manual';
+      const runtimeMinutes = parseValidRuntime(
+        row['runtimeminutes'] || row['runtime_minutes'] || row['runtime']
+      );
+      const directors = splitMultiValue(row['directors'], true);
+      const countries = splitMultiValue(row['countries'], true);
+      const genres = splitMultiValue(row['genres'], true);
+      const imdbId = parseValidImdbId(row['imdb_id'] || row['imdbid']);
+      const tmdbId = parseValidTmdbId(row['tmdb_id'] || row['tmdbid']);
+      const originalTitleHint = stripFormulaPrefix(row['original_title'] || row['originaltitle'] || '').slice(0, 500) || null;
+
+      if (!watchedDate) {
+        warnings.push(
+          buildDateWarning({
+            fileId,
+            fileName,
+            rowIndex: r,
+            fileSubtype,
+            source,
+            title,
+            originalTitleHint,
+            releaseYear,
+            rawDate,
+            watchedTime,
+            rating,
+            explicitRewatch,
+            imdbId,
+            tmdbId,
+            runtimeMinutes,
+            genres,
+            directors,
+            countries,
+          })
+        );
+        continue;
+      }
+
+      const datePrecision: DatePrecision = watchedTime ? 'exact_watch_time' : 'exact_watch_date';
+      rows.push({
+        tempId: makeTempId(),
+        fileId,
+        fileName,
+        rowIndex: r,
+        fileSubtype,
+        datePrecision,
+        source,
+        sourcesMask: sourceToMask(source),
+        title,
+        originalTitleHint,
+        releaseYear,
+        watchedDate,
+        loggedDate: null,
+        watchedTime,
+        rating,
+        explicitRewatch,
+        imdbId,
+        tmdbId,
+        runtimeMinutes,
+        genres,
+        directors,
+        countries,
+      });
+      continue;
+    }
+
+    // Letterboxd (diary / ratings / watched) or generic CSV
+    const title = stripFormulaPrefix(row['name'] || row['title'] || row['movie'] || '').slice(0, 500);
     if (!title) continue;
 
-    const releaseYear = Number.parseInt(row['year'] || row['movieyear'] || row['release_year'] || '', 10) || null;
-    const watchedDate =
+    const releaseYear = parseValidYear(row['year'] || row['movieyear'] || row['release_year']);
+    const loggedDate = normalizeDateString(row['date']);
+    const explicitWatchedDate =
       normalizeDateString(row['watched date']) ||
-      normalizeDateString(row['date']) ||
       normalizeDateString(row['watched']) ||
-      normalizeDateString(row['watchedat']) ||
-      new Date().toISOString().slice(0, 10);
+      normalizeDateString(row['watchedat']);
+    const watchedDate = explicitWatchedDate || loggedDate;
+    const rawDate = row['watched date'] || row['date'] || row['watched'] || row['watchedat'] || '';
+    const watchedTime = normalizeTimeString(row['watched_time'] || row['time'] || '');
     const rating = normalizeFiveStarRating(row['rating'], 'auto');
-    const rwRaw = (row['rewatch'] || row['rewatched'] || '').toLowerCase();
-    const isRewatch = rwRaw === 'yes' || rwRaw === 'true' || rwRaw === '1';
-    const rawTime = row['watched_time'] || row['time'] || '';
-    const watchedTime = normalizeTimeString(rawTime);
+    const rwRaw = (row['rewatch'] || row['rewatched'] || '').trim().toLowerCase();
+    const explicitRewatch = rwRaw === 'yes' || rwRaw === 'true' || rwRaw === '1';
+    const runtimeMinutes = parseValidRuntime(row['runtime'] || row['runtime_minutes']);
+    const genres = splitMultiValue(row['genres']);
+    const directors = splitMultiValue(row['directors']);
+    const countries = splitMultiValue(row['countries']);
 
-    parsed.push({
+    if (!watchedDate) {
+      warnings.push(
+        buildDateWarning({
+          fileId,
+          fileName,
+          rowIndex: r,
+          fileSubtype,
+          source: 'csv_letterboxd',
+          title,
+          originalTitleHint: null,
+          releaseYear,
+          rawDate,
+          watchedTime,
+          rating,
+          explicitRewatch,
+          imdbId: null,
+          tmdbId: null,
+          runtimeMinutes,
+          genres,
+          directors,
+          countries,
+        })
+      );
+      continue;
+    }
+
+    let datePrecision: DatePrecision;
+    if (watchedTime) {
+      datePrecision = 'exact_watch_time';
+    } else if (explicitWatchedDate) {
+      datePrecision = 'exact_watch_date';
+    } else if (fileSubtype === 'letterboxd_ratings') {
+      datePrecision = 'rated_date';
+    } else {
+      datePrecision = 'logged_date';
+    }
+
+    rows.push({
       tempId: makeTempId(),
+      fileId,
+      fileName,
+      rowIndex: r,
+      fileSubtype,
+      datePrecision,
+      source: 'csv_letterboxd',
+      sourcesMask: sourceToMask('csv_letterboxd'),
       title,
+      originalTitleHint: null,
       releaseYear,
       watchedDate,
+      loggedDate: loggedDate ?? (fileSubtype !== 'letterboxd_diary' ? watchedDate : null),
       watchedTime,
       rating,
-      isRewatch,
-      source: 'csv_letterboxd',
+      explicitRewatch,
       imdbId: null,
       tmdbId: null,
-      runtimeMinutes: Number.parseInt(row['runtime'] || row['runtime_minutes'] || '', 10) || null,
-      genres: splitMultiValue(row['genres']),
-      directors: splitMultiValue(row['directors']),
-      countries: splitMultiValue(row['countries']),
-      importKey: '',
-      isDuplicate: false,
-      autoRewatchDetected: false,
+      runtimeMinutes,
+      genres,
+      directors,
+      countries,
     });
   }
 
-  return parsed;
+  return {
+    rows,
+    warnings,
+    skippedNonMoviesCount,
+    fileId,
+    fileName,
+    fileSubtype,
+  };
 }
 
 function findTxtSeparator(text: string): number {
@@ -304,7 +580,7 @@ function parseTxtDate(text: string, year: number): string | null {
     const match = text.match(new RegExp(`(\\d{1,2})(?:[-–]\\d{1,2})?\\s+${monthName}`, 'i'));
     if (match) {
       const day = Number.parseInt(match[1], 10);
-      if (day >= 1 && day <= 31) {
+      if (isValidCalendarDate(year, monthIndex + 1, day)) {
         return toIsoDate(year, monthIndex, day);
       }
     }
@@ -336,18 +612,23 @@ function parseTxtRating(text: string): number | null {
   return normalizeFiveStarRating(score10, '10');
 }
 
-export function parseRussianTxtDiary(content: string): ParsedImportRow[] {
+export function parseRussianTxtDiary(content: string, meta?: ParseMeta): ParseImportResult {
+  const fileId = meta?.fileId ?? makeTempId('file');
+  const fileName = meta?.fileName ?? 'diary.txt';
   const lines = content.split(/\r?\n/);
   let currentYear = new Date().getFullYear();
-  const rows: ParsedImportRow[] = [];
+  const rows: RawImportRow[] = [];
+  const warnings: ImportWarningRow[] = [];
 
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
     const line = rawLine.trim();
     if (!line) continue;
 
     const yearHeader = line.match(/просмотренные фильмы\s+(\d{4})/i);
     if (yearHeader) {
-      currentYear = Number.parseInt(yearHeader[1], 10);
+      const parsedHeaderYear = parseValidYear(yearHeader[1]);
+      if (parsedHeaderYear) currentYear = parsedHeaderYear;
       continue;
     }
 
@@ -363,249 +644,267 @@ export function parseRussianTxtDiary(content: string): ParsedImportRow[] {
     const titleMatch = titlePart.match(/^(.+?)\s*\((\d{4})\)\s*$/);
     if (!titleMatch) continue;
 
-    const title = stripFormulaPrefix(titleMatch[1]);
+    const title = stripFormulaPrefix(titleMatch[1]).slice(0, 500);
     if (!title) continue;
-    const releaseYear = Number.parseInt(titleMatch[2], 10);
-    const watchedDate = parseTxtDate(infoPart, currentYear) ?? `${currentYear}-01-01`;
+    const releaseYear = parseValidYear(titleMatch[2]);
+    const watchedDate = parseTxtDate(infoPart, currentYear);
     const watchedTime = parseTxtTime(infoPart);
     const rating = parseTxtRating(infoPart);
-    const isRewatch = /🔁|Пересмотрел/i.test(rawLine);
+    const explicitRewatch = /🔁|Пересмотрел/i.test(rawLine);
+
+    if (!watchedDate) {
+      warnings.push(
+        buildDateWarning({
+          fileId,
+          fileName,
+          rowIndex: i + 1,
+          fileSubtype: 'txt_diary',
+          source: 'txt_diary',
+          title,
+          originalTitleHint: null,
+          releaseYear,
+          rawDate: infoPart,
+          watchedTime,
+          rating,
+          explicitRewatch,
+          imdbId: null,
+          tmdbId: null,
+          runtimeMinutes: null,
+          genres: [],
+          directors: [],
+          countries: [],
+        })
+      );
+      continue;
+    }
 
     rows.push({
       tempId: makeTempId(),
+      fileId,
+      fileName,
+      rowIndex: i + 1,
+      fileSubtype: 'txt_diary',
+      datePrecision: watchedTime ? 'exact_watch_time' : 'exact_watch_date',
+      source: 'txt_diary',
+      sourcesMask: sourceToMask('txt_diary'),
       title,
+      originalTitleHint: null,
       releaseYear,
       watchedDate,
+      loggedDate: null,
       watchedTime,
       rating,
-      isRewatch,
-      source: 'txt_diary',
+      explicitRewatch,
       imdbId: null,
       tmdbId: null,
       runtimeMinutes: null,
       genres: [],
       directors: [],
       countries: [],
-      importKey: '',
-      isDuplicate: false,
-      autoRewatchDetected: false,
     });
-    if (rows.length > MAX_IMPORT_ROWS) {
+
+    if (rows.length + warnings.length > MAX_IMPORT_ROWS) {
       throw new Error('Слишком много записей в файле (максимум 10 000 строк).');
     }
   }
 
-  return rows;
+  return {
+    rows,
+    warnings,
+    skippedNonMoviesCount: 0,
+    fileId,
+    fileName,
+    fileSubtype: 'txt_diary',
+  };
 }
 
-export function parseJsonImport(content: string): ParsedImportRow[] {
+export function parseJsonImport(content: string, meta?: ParseMeta): ParseImportResult {
+  const fileId = meta?.fileId ?? makeTempId('file');
+  const fileName = meta?.fileName ?? 'export.json';
   const data = JSON.parse(content) as unknown;
   const rawItems: unknown[] = Array.isArray(data)
     ? data
     : typeof data === 'object' &&
         data !== null &&
         Array.isArray((data as { movies?: unknown }).movies)
-      ? ((data as { movies: unknown[] }).movies)
+      ? (data as { movies: unknown[] }).movies
       : [];
 
   if (rawItems.length > MAX_IMPORT_ROWS) {
     throw new Error('Слишком много записей в файле (максимум 10 000 строк).');
   }
 
-  return rawItems
-    .map((raw): ParsedImportRow | null => {
-      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-        return null;
+  const rows: RawImportRow[] = [];
+  const warnings: ImportWarningRow[] = [];
+
+  rawItems.forEach((raw, idx) => {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return;
+    }
+    const item = raw as Record<string, unknown>;
+    const rawTitle =
+      typeof item.title === 'string'
+        ? item.title
+        : typeof item.name === 'string'
+          ? item.name
+          : '';
+    const title = stripFormulaPrefix(rawTitle).slice(0, 500);
+    if (!title) return;
+
+    const originalTitleHint =
+      typeof item.original_title === 'string'
+        ? stripFormulaPrefix(item.original_title).slice(0, 500) || null
+        : null;
+    const releaseYear = parseValidYear(item.release_year ?? item.movieYear ?? item.year);
+
+    let rawDate = '';
+    let watchedDate: string | null = null;
+    if (typeof item.watched_date === 'string') {
+      rawDate = item.watched_date;
+      watchedDate = normalizeDateString(item.watched_date);
+    } else if (typeof item.watchedAt === 'number' && Number.isFinite(item.watchedAt)) {
+      rawDate = String(item.watchedAt);
+      const d = new Date(item.watchedAt);
+      if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1888 && d.getFullYear() <= 2100) {
+        watchedDate = toIsoDate(d.getFullYear(), d.getMonth(), d.getDate());
       }
-      const item = raw as Record<string, unknown>;
-      const rawTitle = typeof item.title === 'string' ? item.title : typeof item.name === 'string' ? item.name : '';
-      const title = stripFormulaPrefix(rawTitle).slice(0, 500);
-      if (!title) return null;
+    } else if (typeof item.watchedAt === 'string') {
+      rawDate = item.watchedAt;
+      watchedDate = normalizeDateString(item.watchedAt);
+    }
 
-      const parsedYear = Number.parseInt(String(item.release_year ?? item.movieYear ?? item.year ?? ''), 10);
-      const releaseYear =
-        Number.isInteger(parsedYear) && parsedYear >= 1870 && parsedYear <= 2100 ? parsedYear : null;
+    const rawRating = item.rating as string | number | null | undefined;
+    const rating = normalizeFiveStarRating(rawRating, 'auto');
+    const explicitRewatch = Boolean(item.is_rewatch ?? item.rewatched);
+    const watchedTime = normalizeTimeString(item.watched_time);
 
-      let watchedDate: string | null = null;
-      if (typeof item.watched_date === 'string') {
-        watchedDate = normalizeDateString(item.watched_date);
-      } else if (typeof item.watchedAt === 'number' && Number.isFinite(item.watchedAt)) {
-        const d = new Date(item.watchedAt);
-        if (!Number.isNaN(d.getTime()) && d.getFullYear() >= 1888 && d.getFullYear() <= 2100) {
-          watchedDate = toIsoDate(d.getFullYear(), d.getMonth(), d.getDate());
-        }
-      } else if (typeof item.watchedAt === 'string') {
-        watchedDate = normalizeDateString(item.watchedAt);
-      }
+    const rawSource = typeof item.source === 'string' ? (item.source as WatchSource) : null;
+    const source: WatchSource =
+      rawSource && VALID_WATCH_SOURCES.has(rawSource) ? rawSource : 'csv_letterboxd';
 
-      const rawRating = item.rating as string | number | null | undefined;
-      const rating = normalizeFiveStarRating(rawRating, 'auto');
-      const isRewatch = Boolean(item.is_rewatch ?? item.rewatched);
-      const watchedTime = normalizeTimeString(item.watched_time);
+    const rawMask =
+      typeof item.sources_mask === 'number' &&
+      Number.isInteger(item.sources_mask) &&
+      item.sources_mask > 0 &&
+      item.sources_mask <= 32767
+        ? item.sources_mask
+        : 0;
+    const sourcesMask = mergeSourceMasks(rawMask, sourceToMask(source));
 
-      const rawSource = typeof item.source === 'string' ? (item.source as WatchSource) : null;
-      const source: WatchSource = rawSource && VALID_WATCH_SOURCES.has(rawSource) ? rawSource : 'csv_letterboxd';
+    const imdbId = parseValidImdbId(item.imdb_id);
+    const tmdbId = parseValidTmdbId(item.tmdb_id);
+    const runtimeMinutes = parseValidRuntime(item.runtime_override_minutes ?? item.runtime_minutes);
+    const genres = sanitizeMetaArray(item.genres);
+    const directors = sanitizeMetaArray(item.directors);
+    const countries = sanitizeMetaArray(item.countries);
 
-      const imdbId =
-        typeof item.imdb_id === 'string' && /^tt\d{5,10}$/.test(item.imdb_id.trim())
-          ? item.imdb_id.trim()
-          : null;
-      const tmdbId =
-        typeof item.tmdb_id === 'number' &&
-        Number.isInteger(item.tmdb_id) &&
-        item.tmdb_id > 0 &&
-        item.tmdb_id <= 2_147_483_647
-          ? item.tmdb_id
-          : null;
-      const runtimeMinutes =
-        typeof item.runtime_minutes === 'number' &&
-        Number.isFinite(item.runtime_minutes) &&
-        item.runtime_minutes >= 1 &&
-        item.runtime_minutes <= 1500
-          ? Math.round(item.runtime_minutes)
-          : null;
+    if (!watchedDate) {
+      warnings.push(
+        buildDateWarning({
+          fileId,
+          fileName,
+          rowIndex: idx + 1,
+          fileSubtype: 'cinelog_json',
+          source,
+          title,
+          originalTitleHint,
+          releaseYear,
+          rawDate,
+          watchedTime,
+          rating,
+          explicitRewatch,
+          imdbId,
+          tmdbId,
+          runtimeMinutes,
+          genres,
+          directors,
+          countries,
+        })
+      );
+      return;
+    }
 
-      return {
-        tempId: makeTempId(),
-        title,
-        releaseYear,
-        watchedDate: watchedDate ?? new Date().toISOString().slice(0, 10),
-        watchedTime,
-        rating,
-        isRewatch,
-        source,
-        imdbId,
-        tmdbId,
-        runtimeMinutes,
-        genres: sanitizeMetaArray(item.genres),
-        directors: sanitizeMetaArray(item.directors),
-        countries: sanitizeMetaArray(item.countries),
-        importKey: '',
-        isDuplicate: false,
-        autoRewatchDetected: false,
-      };
-    })
-    .filter((x): x is ParsedImportRow => x !== null);
+    rows.push({
+      tempId: makeTempId(),
+      fileId,
+      fileName,
+      rowIndex: idx + 1,
+      fileSubtype: 'cinelog_json',
+      datePrecision: watchedTime ? 'exact_watch_time' : 'exact_watch_date',
+      source,
+      sourcesMask,
+      title,
+      originalTitleHint,
+      releaseYear,
+      watchedDate,
+      loggedDate: null,
+      watchedTime,
+      rating,
+      explicitRewatch,
+      imdbId,
+      tmdbId,
+      runtimeMinutes,
+      genres,
+      directors,
+      countries,
+    });
+  });
+
+  return {
+    rows,
+    warnings,
+    skippedNonMoviesCount: 0,
+    fileId,
+    fileName,
+    fileSubtype: 'cinelog_json',
+  };
 }
 
-const MAX_IMPORT_FILE_BYTES = 15 * 1024 * 1024;
-
-export async function parseImportFile(file: File): Promise<ParsedImportRow[]> {
+export async function parseImportFile(file: File, meta?: ParseMeta): Promise<ParseImportResult> {
   if (file.size > MAX_IMPORT_FILE_BYTES) {
     throw new Error('Файл слишком большой (максимум 15 МБ).');
   }
   const content = await file.text();
+  const resolvedMeta: ParseMeta = {
+    fileId: meta?.fileId ?? makeTempId('file'),
+    fileName: meta?.fileName ?? file.name,
+  };
   const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-  if (ext === 'csv') return parseCsvContent(content);
-  if (ext === 'txt') return parseRussianTxtDiary(content);
-  if (ext === 'json') return parseJsonImport(content);
+  if (ext === 'csv') return parseCsvContent(content, resolvedMeta);
+  if (ext === 'txt') return parseRussianTxtDiary(content, resolvedMeta);
+  if (ext === 'json') return parseJsonImport(content, resolvedMeta);
   throw new Error(`Неподдерживаемый формат файла: .${ext}`);
 }
 
-function filmIdentityKey(title: string, releaseYear: number | null): string {
-  return `${title.trim().toLowerCase()}::${releaseYear ?? ''}`;
-}
+export function promoteWarningToRawRow(
+  warning: ImportWarningRow,
+  rawDateInput: string
+): RawImportRow | null {
+  const watchedDate = normalizeDateString(rawDateInput);
+  if (!watchedDate) return null;
 
-function exactWatchKey(title: string, releaseYear: number | null, watchedDate: string): string {
-  return `${filmIdentityKey(title, releaseYear)}::${watchedDate}`;
-}
-
-/**
- * Annotates parsed import rows with duplicate flags, automatic rewatch detection,
- * and deterministic idempotent import_key values for Supabase batch upsert.
- */
-export function annotateImportBatch(
-  rows: ParsedImportRow[],
-  existingEntries: WatchEntry[]
-): ParsedImportRow[] {
-  const seenExact = new Set<string>();
-  const earliestSeenDate = new Map<string, string>();
-
-  for (const existing of existingEntries) {
-    seenExact.add(exactWatchKey(existing.title, existing.release_year, existing.watched_date));
-    const filmKey = filmIdentityKey(existing.title, existing.release_year);
-    const prev = earliestSeenDate.get(filmKey);
-    if (!prev || existing.watched_date < prev) {
-      earliestSeenDate.set(filmKey, existing.watched_date);
-    }
-
-    if (existing.original_title && existing.original_title.trim()) {
-      seenExact.add(
-        exactWatchKey(existing.original_title, existing.release_year, existing.watched_date)
-      );
-      const origFilmKey = filmIdentityKey(existing.original_title, existing.release_year);
-      const prevOrig = earliestSeenDate.get(origFilmKey);
-      if (!prevOrig || existing.watched_date < prevOrig) {
-        earliestSeenDate.set(origFilmKey, existing.watched_date);
-      }
-    }
-  }
-
-  // Sort a copy chronologically so earlier watches in the same CSV establish first-watch dates
-  const chronological = [...rows].sort((a, b) => a.watchedDate.localeCompare(b.watchedDate));
-  const rowResults = new Map<string, ParsedImportRow>();
-  const occurrenceCounts = new Map<string, number>();
-
-  for (const row of chronological) {
-    const exactKey = exactWatchKey(row.title, row.releaseYear, row.watchedDate);
-    const filmKey = filmIdentityKey(row.title, row.releaseYear);
-    const isDuplicate = seenExact.has(exactKey);
-
-    let isRewatch = row.isRewatch;
-    let autoRewatchDetected = false;
-
-    if (!isDuplicate) {
-      seenExact.add(exactKey);
-      const firstDate = earliestSeenDate.get(filmKey);
-      if (firstDate && firstDate < row.watchedDate) {
-        if (!isRewatch) {
-          autoRewatchDetected = true;
-        }
-        isRewatch = true;
-      } else if (!firstDate) {
-        earliestSeenDate.set(filmKey, row.watchedDate);
-      }
-    }
-
-    const baseKey = `${row.source}:${row.title.trim().toLowerCase().slice(0, 120)}:${row.releaseYear ?? 0}:${row.watchedDate}`;
-    const occ = (occurrenceCounts.get(baseKey) ?? 0) + 1;
-    occurrenceCounts.set(baseKey, occ);
-
-    rowResults.set(row.tempId, {
-      ...row,
-      isRewatch,
-      isDuplicate,
-      autoRewatchDetected,
-      importKey: `${baseKey}:${occ}`.slice(0, 300),
-    });
-  }
-
-  return rows.map((r) => rowResults.get(r.tempId)!);
-}
-
-export function parsedRowsToLocalWatchEntries(rows: ParsedImportRow[]): WatchEntry[] {
-  return rows
-    .filter((r) => !r.isDuplicate)
-    .map((r, idx) => ({
-      id: `local-${Date.now()}-${idx}`,
-      movie_id: `local-movie-${r.title.toLowerCase().replace(/\s+/g, '-')}-${r.releaseYear ?? 0}`,
-      tmdb_id: r.tmdbId,
-      imdb_id: r.imdbId,
-      title: r.title,
-      original_title: null,
-      release_year: r.releaseYear,
-      watched_date: r.watchedDate,
-      watched_time: r.watchedTime,
-      rating: r.rating,
-      is_rewatch: r.isRewatch,
-      source: r.source,
-      runtime_minutes: r.runtimeMinutes ?? 120,
-      runtime_override_minutes: null,
-      genres: r.genres,
-      directors: r.directors,
-      countries: r.countries,
-      poster_url: null,
-      import_key: r.importKey,
-      created_at: `${r.watchedDate}T${r.watchedTime ?? '00:00:00'}Z`,
-    }));
+  return {
+    tempId: warning.tempId,
+    fileId: warning.fileId,
+    fileName: warning.fileName,
+    rowIndex: warning.rowIndex,
+    fileSubtype: warning.fileSubtype,
+    datePrecision: warning.watchedTime ? 'exact_watch_time' : 'exact_watch_date',
+    source: warning.source,
+    sourcesMask: sourceToMask(warning.source),
+    title: warning.title,
+    originalTitleHint: warning.originalTitleHint,
+    releaseYear: warning.releaseYear,
+    watchedDate,
+    loggedDate: null,
+    watchedTime: warning.watchedTime,
+    rating: warning.rating,
+    explicitRewatch: warning.explicitRewatch,
+    imdbId: warning.imdbId,
+    tmdbId: warning.tmdbId,
+    runtimeMinutes: warning.runtimeMinutes,
+    genres: warning.genres,
+    directors: warning.directors,
+    countries: warning.countries,
+  };
 }

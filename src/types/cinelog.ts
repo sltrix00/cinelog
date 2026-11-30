@@ -38,6 +38,7 @@ export interface WatchEntry {
   rating: number | null; // 0.5 - 5.0 scale
   is_rewatch: boolean;
   source: WatchSource;
+  sources_mask?: number;
   runtime_minutes: number | null;
   runtime_override_minutes: number | null;
   genres: string[];
@@ -228,24 +229,223 @@ export interface TasteAccentItem {
   avgRating: string;
 }
 
-export interface ParsedImportRow {
+export type ImportFileSubtype =
+  | 'letterboxd_diary'
+  | 'letterboxd_ratings'
+  | 'letterboxd_watched'
+  | 'imdb_ratings'
+  | 'cinelog_csv'
+  | 'txt_diary'
+  | 'cinelog_json';
+
+export type DatePrecision =
+  | 'exact_watch_time'
+  | 'exact_watch_date'
+  | 'logged_date'
+  | 'rated_date'
+  | 'approximate';
+
+export interface RawImportRow {
   tempId: string;
+  fileId: string;
+  fileName: string;
+  rowIndex: number;
+  fileSubtype: ImportFileSubtype;
+  datePrecision: DatePrecision;
+  source: WatchSource;
+  sourcesMask: number;
   title: string;
+  originalTitleHint: string | null;
   releaseYear: number | null;
   watchedDate: string; // YYYY-MM-DD
-  watchedTime: string | null;
-  rating: number | null;
-  isRewatch: boolean;
-  source: WatchSource;
+  loggedDate: string | null; // Letterboxd diary "Date" (when logged)
+  watchedTime: string | null; // HH:MM:SS
+  rating: number | null; // 0.5 - 5.0
+  explicitRewatch: boolean;
   imdbId: string | null;
   tmdbId: number | null;
   runtimeMinutes: number | null;
   genres: string[];
   directors: string[];
   countries: string[];
-  importKey: string;
-  isDuplicate: boolean;
-  autoRewatchDetected: boolean;
+}
+
+export interface ImportWarningRow {
+  tempId: string;
+  fileId: string;
+  fileName: string;
+  rowIndex: number;
+  fileSubtype: ImportFileSubtype;
+  source: WatchSource;
+  title: string;
+  originalTitleHint: string | null;
+  releaseYear: number | null;
+  rawDate: string;
+  watchedTime: string | null;
+  rating: number | null;
+  explicitRewatch: boolean;
+  imdbId: string | null;
+  tmdbId: number | null;
+  runtimeMinutes: number | null;
+  genres: string[];
+  directors: string[];
+  countries: string[];
+  reason: 'missing_date' | 'invalid_date';
+  message: string;
+}
+
+export interface ParseImportResult {
+  rows: RawImportRow[];
+  warnings: ImportWarningRow[];
+  skippedNonMoviesCount: number;
+  fileId: string;
+  fileName: string;
+  fileSubtype: ImportFileSubtype;
+}
+
+export interface ResolvedImportRow extends RawImportRow {
+  resolvedMovie: MovieRecord;
+  canonicalFilmKey: string;
+  matchSource: 'existing_cache' | 'tmdb_proxy' | 'demo_catalog' | 'fallback';
+}
+
+export type ProbableMatchReason =
+  | 'midnight_crossover'
+  | 'imdb_or_rated_delay'
+  | 'adjacent_day_same_rating'
+  | 'adjacent_day_diff_source';
+
+export type FieldConflictField =
+  | 'watched_date'
+  | 'watched_time'
+  | 'rating'
+  | 'is_rewatch'
+  | 'runtime_override_minutes';
+
+export interface FieldConflictOption<T = string | number | boolean | null> {
+  optionId: string;
+  value: T;
+  label: string;
+  sourceLabel: string;
+  isDefault: boolean;
+}
+
+export interface FieldConflict {
+  field: FieldConflictField;
+  fieldLabel: string;
+  options: FieldConflictOption[];
+  defaultOptionId: string;
+}
+
+export type ReconciledGroupKind =
+  | 'new'
+  | 'auto_merge'
+  | 'conflicted'
+  | 'probable_match'
+  | 'exact_duplicate';
+
+export interface ReconciledSnapshot {
+  movieId: string;
+  tmdbId: number | null;
+  imdbId: string | null;
+  title: string;
+  originalTitle: string | null;
+  releaseYear: number | null;
+  watchedDate: string;
+  watchedTime: string | null;
+  rating: number | null;
+  isRewatch: boolean;
+  source: WatchSource;
+  sourcesMask: number;
+  runtimeOverrideMinutes: number | null;
+}
+
+export interface ReconciledDuplicateNote {
+  tempId: string;
+  fileId: string;
+  fileName: string;
+  rowIndex: number;
+  title: string;
+  releaseYear: number | null;
+  watchedDate: string;
+  watchedTime: string | null;
+  rating: number | null;
+  source: WatchSource;
+  reason: 'intra_file_duplicate' | 'exact_existing_duplicate';
+}
+
+export interface ReconcileGroup {
+  groupId: string;
+  kind: ReconciledGroupKind;
+  canonicalFilmKey: string;
+  movie: MovieRecord;
+  existingEntry: WatchEntry | null;
+  absorbedExistingEntries: WatchEntry[];
+  incomingRows: ResolvedImportRow[];
+  intraFileDuplicates: ReconciledDuplicateNote[];
+  before: ReconciledSnapshot | null;
+  merged: ReconciledSnapshot;
+  conflicts: FieldConflict[];
+  probableMatchReason: ProbableMatchReason | null;
+  dayDelta: number | null;
+}
+
+export interface ReconcileResult {
+  groups: ReconcileGroup[];
+  duplicates: ReconciledDuplicateNote[];
+}
+
+export interface GroupUserDecision {
+  action: 'apply' | 'merge' | 'keep_separate' | 'split' | 'skip';
+  fieldOverrides: Partial<Record<FieldConflictField, string>>; // field -> optionId
+}
+
+export type UserDecisionMap = Record<string, GroupUserDecision>;
+
+export interface ImportPlanInsert {
+  movie_id: string;
+  watched_date: string;
+  watched_time_min: number | null;
+  rating_x2: number | null;
+  is_rewatch: boolean;
+  source: WatchSource;
+  sources_mask: number;
+  runtime_override_minutes: number | null;
+  import_key: string;
+}
+
+export interface ImportPlanUpdate {
+  id: string;
+  movie_id?: string;
+  watched_date?: string;
+  watched_time_min?: number | null;
+  rating_x2?: number | null;
+  is_rewatch?: boolean;
+  source?: WatchSource;
+  sources_mask?: number;
+  runtime_override_minutes?: number | null;
+  import_key?: string;
+}
+
+export interface ImportCommitPlan {
+  inserts: ImportPlanInsert[];
+  updates: ImportPlanUpdate[];
+  deletes: string[];
+  summary: {
+    newCount: number;
+    mergedCount: number;
+    updatedCount: number;
+    deletedCount: number;
+    duplicateCount: number;
+    unresolvedConflictsCount: number;
+    probablePendingCount: number;
+  };
+}
+
+export interface ApplyImportPlanResult {
+  inserted: number;
+  updated: number;
+  deleted: number;
 }
 
 export interface ReferenceDateContext {

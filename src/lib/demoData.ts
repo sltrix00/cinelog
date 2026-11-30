@@ -1,4 +1,5 @@
 import type { MovieRecord, TimeOfDayBucket, WatchEntry } from '../types/cinelog';
+import { sourceToMask } from './watchLogCodec';
 
 // Reference Simulation Constants: Nov 20, 2026 = Day 324 of 365 (matches cinelog.html)
 export const SIM_YEAR = 2026;
@@ -185,6 +186,7 @@ export function generateYearLogs(
       rating,
       is_rewatch: isRewatch,
       source: 'manual',
+      sources_mask: sourceToMask('manual'),
       runtime_minutes: runtime,
       runtime_override_minutes: null,
       genres: [movie.genre],

@@ -992,7 +992,7 @@ async function mergeFallbackIntoExistingTmdbMovie(
 
   const { error: repointErr } = await serviceClient
     .from('watch_logs')
-    .update({ movie_id: existingRow.id })
+    .update({ movie_id: existingRow.id, import_key_hash: null })
     .eq('movie_id', fallbackRow.id)
     .eq('user_id', userId);
 
@@ -1155,7 +1155,7 @@ async function handleReenrichUnmatched(
 
       const { error: repointErr } = await serviceClient
         .from('watch_logs')
-        .update({ movie_id: canonicalMovie.id })
+        .update({ movie_id: canonicalMovie.id, import_key_hash: null })
         .eq('movie_id', movieRow.id)
         .eq('user_id', userId);
 

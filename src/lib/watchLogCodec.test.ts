@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatWatchSourceLabel,
+  formatWatchSourceShortLabel,
   halfStarsToRating,
   isValidWatchLogId,
+  maskToSources,
+  mergeSourceMasks,
   minutesToTimeString,
   ratingToHalfStars,
+  sourceToMask,
   timeStringToMinutes,
 } from './watchLogCodec';
 
@@ -71,6 +76,35 @@ describe('watchLogCodec', () => {
       expect(isValidWatchLogId('-1')).toBe(false);
       expect(isValidWatchLogId('12.3')).toBe(false);
       expect(isValidWatchLogId('550e8400-e29b-41d4-a716-446655440000')).toBe(false);
+    });
+  });
+
+  describe('sources_mask bitmask helpers', () => {
+    it('maps each WatchSource to its exact bitmask and merges cleanly', () => {
+      expect(sourceToMask('manual')).toBe(1);
+      expect(sourceToMask('csv_letterboxd')).toBe(2);
+      expect(sourceToMask('csv_imdb')).toBe(4);
+      expect(sourceToMask('extension')).toBe(8);
+      expect(sourceToMask('txt_diary')).toBe(16);
+
+      const merged = mergeSourceMasks(
+        sourceToMask('txt_diary'),
+        sourceToMask('csv_letterboxd'),
+        sourceToMask('csv_imdb'),
+        null,
+        undefined
+      );
+      expect(merged).toBe(22);
+      expect(maskToSources(merged)).toEqual(['txt_diary', 'csv_letterboxd', 'csv_imdb']);
+    });
+
+    it('falls back to fallbackSource when mask is 0/null and exposes labels', () => {
+      expect(maskToSources(0, 'manual')).toEqual(['manual']);
+      expect(maskToSources(null, 'extension')).toEqual(['extension']);
+      expect(maskToSources(0)).toEqual([]);
+
+      expect(formatWatchSourceLabel('txt_diary')).toBe('TXT-дневник');
+      expect(formatWatchSourceShortLabel('csv_letterboxd')).toBe('LB');
     });
   });
 });
