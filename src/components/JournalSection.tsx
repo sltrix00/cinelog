@@ -33,9 +33,11 @@ import { formatRatingShort, formatRatingValue, type RatingFormat } from '../lib/
 import {
   formatWatchSourceLabel,
   formatWatchSourceShortLabel,
+  getEffectiveWatchSources,
   maskToSources,
+  matchesWatchSourceFilter,
 } from '../lib/watchLogCodec';
-import type { ReenrichSummary, WatchEntry, YearFilter } from '../types/cinelog';
+import type { ReenrichSummary, WatchEntry, WatchSource, YearFilter } from '../types/cinelog';
 import { useModalA11y } from './useModalA11y';
 
 interface JournalSectionProps {
@@ -59,6 +61,14 @@ interface JournalSectionProps {
 }
 
 type SortKey = 'date-desc' | 'date-asc' | 'rating-desc' | 'rating-asc' | 'title-asc';
+
+const SOURCE_FILTER_OPTIONS: ReadonlyArray<{ id: WatchSource; label: string }> = [
+  { id: 'csv_imdb', label: 'IMDb' },
+  { id: 'csv_letterboxd', label: 'Letterboxd' },
+  { id: 'txt_diary', label: 'TXT-дневник' },
+  { id: 'manual', label: 'Вручную' },
+  { id: 'extension', label: 'Расширение' },
+];
 
 type BulkDeleteState =
   | { mode: 'selected'; ids: string[]; step: 1 | 2 }
@@ -88,6 +98,7 @@ export function JournalSection({
   const [sortBy, setSortBy] = useState<SortKey>('date-desc');
   const [rewatchesOnly, setRewatchesOnly] = useState(false);
   const [minRating, setMinRating] = useState<number>(0);
+  const [selectedSources, setSelectedSources] = useState<Set<WatchSource>>(() => new Set());
   const [visibleLimit, setVisibleLimit] = useState(18);
   const [pendingDeleteEntry, setPendingDeleteEntry] = useState<WatchEntry | null>(null);
 
@@ -107,18 +118,29 @@ export function JournalSection({
   const activeFilterCount =
     (sortBy !== 'date-desc' ? 1 : 0) +
     (minRating > 0 ? 1 : 0) +
+    (selectedSources.size > 0 ? 1 : 0) +
     (rewatchesOnly ? 1 : 0);
 
   const handleResetFilters = () => {
     setSortBy('date-desc');
     setMinRating(0);
+    setSelectedSources(new Set());
     setRewatchesOnly(false);
+  };
+
+  const toggleSourceFilter = (source: WatchSource) => {
+    setSelectedSources((prev) => {
+      const next = new Set(prev);
+      if (next.has(source)) next.delete(source);
+      else next.add(source);
+      return next;
+    });
   };
 
   // Reset pagination when any filter or sort changes
   useEffect(() => {
     setVisibleLimit(18);
-  }, [search, selectedYear, sortBy, rewatchesOnly, minRating]);
+  }, [search, selectedYear, sortBy, rewatchesOnly, minRating, selectedSources]);
 
   // Prune selection when entries are deleted or updated
   useEffect(() => {
@@ -198,12 +220,41 @@ export function JournalSection({
     }
   }, [bulkDeleteState?.step]);
 
+  const scopedEntries = useMemo(
+    () => filterEntriesByYear(entries, selectedYear),
+    [entries, selectedYear]
+  );
+
+  const sourceCounts = useMemo(() => {
+    const counts: Record<WatchSource, number> = {
+      manual: 0,
+      csv_letterboxd: 0,
+      csv_imdb: 0,
+      extension: 0,
+      txt_diary: 0,
+    };
+    for (const entry of scopedEntries) {
+      for (const src of getEffectiveWatchSources(entry.sources_mask, entry.source)) {
+        counts[src] += 1;
+      }
+    }
+    return counts;
+  }, [scopedEntries]);
+
+  const visibleSourceOptions = useMemo(
+    () =>
+      SOURCE_FILTER_OPTIONS.filter(
+        (opt) => opt.id !== 'extension' || sourceCounts.extension > 0 || selectedSources.has('extension')
+      ),
+    [sourceCounts.extension, selectedSources]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const scoped = filterEntriesByYear(entries, selectedYear);
-    const list = scoped.filter((e) => {
+    const list = scopedEntries.filter((e) => {
       if (rewatchesOnly && !e.is_rewatch) return false;
       if (minRating > 0 && (e.rating === null || e.rating < minRating)) return false;
+      if (!matchesWatchSourceFilter(e, selectedSources)) return false;
       if (q) {
         const hay = `${e.title} ${e.directors.join(' ')} ${e.genres.join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -229,7 +280,7 @@ export function JournalSection({
           );
       }
     });
-  }, [entries, selectedYear, search, sortBy, rewatchesOnly, minRating]);
+  }, [scopedEntries, search, sortBy, rewatchesOnly, minRating, selectedSources]);
 
   const displayed = filtered.slice(0, visibleLimit);
 
@@ -697,6 +748,47 @@ export function JournalSection({
                     className="w-full accent-[#d6b85a] cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#45d1c6]"
                   />
                 </div>
+
+                <fieldset className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <legend className="text-xs text-slate-300">Источник</legend>
+                    <span
+                      className={`tabular-nums text-xs ${
+                        selectedSources.size > 0 ? 'text-[#45d1c6]' : 'text-slate-400'
+                      }`}
+                    >
+                      {selectedSources.size > 0 ? `Выбрано: ${selectedSources.size}` : 'Все'}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {visibleSourceOptions.map((option) => {
+                      const checked = selectedSources.has(option.id);
+                      return (
+                        <label
+                          key={option.id}
+                          className={`flex items-center justify-between gap-2.5 min-h-9 px-3 py-1.5 rounded-xl border text-xs cursor-pointer select-none transition-colors focus-within:ring-2 focus-within:ring-[#45d1c6] ${
+                            checked
+                              ? 'bg-[#45d1c6]/10 border-[#45d1c6]/45 text-white'
+                              : 'bg-canvas border-line hover:border-lineStrong text-slate-200'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSourceFilter(option.id)}
+                              className="w-4 h-4 accent-[#45d1c6] rounded cursor-pointer focus:outline-none"
+                            />
+                            <span className="truncate">{option.label}</span>
+                          </span>
+                          <span className="tabular-nums text-[11px] text-slate-400">
+                            {sourceCounts[option.id]}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </fieldset>
 
                 <label className="flex items-center gap-2.5 min-h-9 px-3 py-1.5 rounded-xl bg-canvas border border-line text-xs text-slate-200 cursor-pointer select-none focus-within:ring-2 focus-within:ring-[#45d1c6]">
                   <input

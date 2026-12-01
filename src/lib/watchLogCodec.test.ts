@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   formatWatchSourceLabel,
   formatWatchSourceShortLabel,
+  getEffectiveWatchSources,
   halfStarsToRating,
   isValidWatchLogId,
   maskToSources,
+  matchesWatchSourceFilter,
   mergeSourceMasks,
   minutesToTimeString,
   ratingToHalfStars,
   sourceToMask,
   timeStringToMinutes,
 } from './watchLogCodec';
+import type { WatchSource } from '../types/cinelog';
 
 describe('watchLogCodec', () => {
   describe('timeStringToMinutes & minutesToTimeString', () => {
@@ -105,6 +108,39 @@ describe('watchLogCodec', () => {
 
       expect(formatWatchSourceLabel('txt_diary')).toBe('TXT-дневник');
       expect(formatWatchSourceShortLabel('csv_letterboxd')).toBe('LB');
+    });
+  });
+
+  describe('getEffectiveWatchSources & matchesWatchSourceFilter', () => {
+    it('matches merged entries if any selected source is present in sources_mask', () => {
+      const mergedEntry = {
+        sources_mask: sourceToMask('csv_imdb') | sourceToMask('csv_letterboxd'),
+        source: 'csv_letterboxd' as WatchSource,
+      };
+
+      expect(matchesWatchSourceFilter(mergedEntry, new Set(['csv_imdb']))).toBe(true);
+      expect(matchesWatchSourceFilter(mergedEntry, new Set(['csv_letterboxd']))).toBe(true);
+      expect(matchesWatchSourceFilter(mergedEntry, new Set(['csv_imdb', 'txt_diary']))).toBe(true);
+      expect(matchesWatchSourceFilter(mergedEntry, new Set(['txt_diary']))).toBe(false);
+    });
+
+    it('falls back to manual when entry has no sources or invalid source', () => {
+      expect(getEffectiveWatchSources(0, null)).toEqual(['manual']);
+      expect(getEffectiveWatchSources(undefined, undefined)).toEqual(['manual']);
+      expect(getEffectiveWatchSources(0, 'unknown' as WatchSource)).toEqual(['manual']);
+
+      const noSourceEntry = { sources_mask: 0, source: null };
+      expect(matchesWatchSourceFilter(noSourceEntry, new Set(['manual']))).toBe(true);
+      expect(matchesWatchSourceFilter(noSourceEntry, new Set(['csv_imdb']))).toBe(false);
+    });
+
+    it('matches all entries when selectedSources is empty and uses valid fallback source', () => {
+      const fallbackEntry = { sources_mask: 0, source: 'csv_imdb' as WatchSource };
+      expect(getEffectiveWatchSources(fallbackEntry.sources_mask, fallbackEntry.source)).toEqual([
+        'csv_imdb',
+      ]);
+      expect(matchesWatchSourceFilter(fallbackEntry, new Set())).toBe(true);
+      expect(matchesWatchSourceFilter({ sources_mask: 0, source: null }, new Set())).toBe(true);
     });
   });
 });

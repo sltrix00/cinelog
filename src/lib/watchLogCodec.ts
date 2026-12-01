@@ -71,6 +71,24 @@ export function maskToSources(
   return out;
 }
 
+export function getEffectiveWatchSources(
+  sourcesMask: number | null | undefined,
+  source?: WatchSource | null
+): WatchSource[] {
+  const validFallback = source && source in WATCH_SOURCE_MASKS ? source : undefined;
+  const sources = maskToSources(sourcesMask, validFallback);
+  return sources.length > 0 ? sources : ['manual'];
+}
+
+export function matchesWatchSourceFilter(
+  entry: { sources_mask?: number | null; source?: WatchSource | null },
+  selectedSources: ReadonlySet<WatchSource>
+): boolean {
+  if (selectedSources.size === 0) return true;
+  const entrySources = getEffectiveWatchSources(entry.sources_mask, entry.source);
+  return entrySources.some((src) => selectedSources.has(src));
+}
+
 export function formatWatchSourceLabel(source: WatchSource): string {
   return SOURCE_LABELS_RU[source] ?? source;
 }
