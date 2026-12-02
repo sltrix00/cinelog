@@ -1,7 +1,7 @@
 {
   "name": "cinelog",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.7.0",
   "description": "Cinelog — personal film analytics SaaS (Vite + React + TypeScript + Supabase)",
   "type": "module",
   "scripts": {
