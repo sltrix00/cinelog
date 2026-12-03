@@ -19,3 +19,35 @@ export const isSupabaseConfigured = Boolean(
 export function loadSupabase() {
   return import('./supabase');
 }
+
+/**
+ * Checks URL params/hash and browser storage for signs of an active or pending
+ * Supabase session so pure landing/demo visitors skip loading @supabase/supabase-js.
+ */
+export function hasPendingAuthSessionHint(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const search = new URLSearchParams(window.location.search);
+    if (search.has('code') || search.has('error') || search.has('token_hash')) {
+      return true;
+    }
+    const hash = window.location.hash;
+    if (
+      hash.includes('access_token=') ||
+      hash.includes('refresh_token=') ||
+      hash.includes('type=recovery') ||
+      hash.includes('error=')
+    ) {
+      return true;
+    }
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (key && /^sb-.*-auth-token/.test(key)) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return false;
+}

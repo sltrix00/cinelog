@@ -18,11 +18,7 @@ import {
 import { formatLocalIsoDate, timeStringToBucket } from '../lib/analytics';
 import { bucketToDefaultTime, DEMO_MOVIE_CATALOG, SIM_DATE_ISO, SIM_YEAR } from '../lib/demoData';
 import { formatRatingValue, type RatingFormat } from '../lib/settings';
-import {
-  enrichMovieViaProxy,
-  isSupabaseConfigured,
-  searchTmdbViaProxyWithError,
-} from '../lib/supabase';
+import { isSupabaseConfigured, loadSupabase } from '../lib/supabaseConfig';
 import type {
   ApplyImportPlanResult,
   ImportCommitPlan,
@@ -222,6 +218,7 @@ export function AddWatchModal({
         setSearching(true);
         setSearchWarning(null);
         try {
+          const { searchTmdbViaProxyWithError } = await loadSupabase();
           const { results, error } = await searchTmdbViaProxyWithError(q);
           if (searchSeqRef.current !== requestSeq) return;
           if (error) {
@@ -279,6 +276,7 @@ export function AddWatchModal({
     if (!isDemoMode && isSupabaseConfigured && item.tmdbId > 0) {
       setSearching(true);
       try {
+        const { enrichMovieViaProxy } = await loadSupabase();
         const enriched = await enrichMovieViaProxy(item.tmdbId);
         if (enriched) {
           if (enriched.runtime_minutes) setRuntime(String(enriched.runtime_minutes));

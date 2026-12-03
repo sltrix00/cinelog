@@ -1,18 +1,39 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, RotateCcw } from 'lucide-react';
-import { AddWatchModal, type AddWatchPayload } from './components/AddWatchModal';
-import { AuthModal } from './components/AuthModal';
-import { DuplicateCleanupModal } from './components/DuplicateCleanupModal';
+import type { AddWatchPayload } from './components/AddWatchModal';
 import { Header } from './components/Header';
 import { JournalSection } from './components/JournalSection';
 import { LandingPage } from './components/LandingPage';
-import { LegalModal, type LegalTab } from './components/LegalModal';
+import type { LegalTab } from './components/LegalModal';
 import { SectionDotNav } from './components/SectionDotNav';
-import { SettingsModal } from './components/SettingsModal';
 import { Tier1KpiSection } from './components/Tier1KpiSection';
-import { Tier2DynamicsSection } from './components/Tier2DynamicsSection';
-import { Tier3RhythmSection } from './components/Tier3RhythmSection';
-import { Tier4DeepAnalyticsSection } from './components/Tier4DeepAnalyticsSection';
+
+const AddWatchModal = lazy(() =>
+  import('./components/AddWatchModal').then((m) => ({ default: m.AddWatchModal }))
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal').then((m) => ({ default: m.AuthModal }))
+);
+const DuplicateCleanupModal = lazy(() =>
+  import('./components/DuplicateCleanupModal').then((m) => ({ default: m.DuplicateCleanupModal }))
+);
+const LegalModal = lazy(() =>
+  import('./components/LegalModal').then((m) => ({ default: m.LegalModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const Tier2DynamicsSection = lazy(() =>
+  import('./components/Tier2DynamicsSection').then((m) => ({ default: m.Tier2DynamicsSection }))
+);
+const Tier3RhythmSection = lazy(() =>
+  import('./components/Tier3RhythmSection').then((m) => ({ default: m.Tier3RhythmSection }))
+);
+const Tier4DeepAnalyticsSection = lazy(() =>
+  import('./components/Tier4DeepAnalyticsSection').then((m) => ({
+    default: m.Tier4DeepAnalyticsSection,
+  }))
+);
 import {
   computeActivityHeatmap,
   computeCumulativeComparison365,
@@ -38,11 +59,9 @@ import {
   peekPendingSignupNickname,
   resolveAuthSyncAction,
 } from './lib/authHelpers';
-import { applyImportPlanLocally } from './lib/importReconciler';
 import { DEMO_ENTRIES, SIM_DAY_OF_YEAR, SIM_YEAR } from './lib/demoData';
 import { exportWatchEntriesAsCsv, exportWatchEntriesAsJson } from './lib/exportData';
 import { formatDashboardSubtitle, resolveProfileNickname } from './lib/headerHelpers';
-import { updateUserNickname, updateUserPreferences } from './lib/profileService';
 import {
   applyThemeToDocument,
   loadUserSettings,
@@ -51,20 +70,10 @@ import {
   type UserSettings,
 } from './lib/settings';
 import {
-  applyImportPlanToSupabase,
-  deleteAllWatchLogs,
-  deleteWatchLogById,
-  deleteWatchLogsByIds,
-  fetchUserProfile,
-  fetchWatchEntries,
-  getVerifiedUser,
-  insertManualWatchLog,
+  hasPendingAuthSessionHint,
   isSupabaseConfigured,
-  onAuthChanged,
-  reenrichUserMovies,
-  signOutAccount,
-  updateWatchLogById,
-} from './lib/supabase';
+  loadSupabase,
+} from './lib/supabaseConfig';
 import type {
   ApplyImportPlanResult,
   ImportCommitPlan,
@@ -97,7 +106,12 @@ export function App() {
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [userNickname, setUserNickname] = useState<string | null>(null);
   const [userTimezone, setUserTimezone] = useState<string | null>(null);
-  const [authChecked, setAuthChecked] = useState(!isSupabaseConfigured);
+  const [shouldInitAuth, setShouldInitAuth] = useState(
+    () => isSupabaseConfigured && hasPendingAuthSessionHint()
+  );
+  const [authChecked, setAuthChecked] = useState(
+    () => !(isSupabaseConfigured && hasPendingAuthSessionHint())
+  );
   const [showDemoDashboard, setShowDemoDashboard] = useState(false);
   const [loadingCloud, setLoadingCloud] = useState(false);
 
@@ -160,6 +174,7 @@ export function App() {
     }) => {
       activeUserIdRef.current = user.id;
       try {
+        const { fetchUserProfile } = await loadSupabase();
         const profile = await fetchUserProfile(user.id);
         if (activeUserIdRef.current !== user.id) return;
 
@@ -191,6 +206,7 @@ export function App() {
         const pendingNickname = peekPendingSignupNickname(user.email);
         if (pendingNickname) {
           try {
+            const { updateUserNickname } = await import('./lib/profileService');
             const saved = await updateUserNickname(pendingNickname);
             clearPendingSignupNickname();
             if (activeUserIdRef.current !== user.id) return;
@@ -223,6 +239,7 @@ export function App() {
         setLoadingCloud(true);
       }
       try {
+        const { fetchWatchEntries } = await loadSupabase();
         const cloudRows = await fetchWatchEntries();
         setEntries(cloudRows);
         setIsDemoMode(false);
@@ -251,9 +268,21 @@ export function App() {
   );
 
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured || shouldInitAuth) return;
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || /^sb-.*-auth-token/.test(event.key)) {
+        setShouldInitAuth(true);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [shouldInitAuth]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !shouldInitAuth) return;
 
     let active = true;
+    let unsubscribe: (() => void) | null = null;
     const hadAuthCode =
       initialHadAuthCodeRef.current || new URLSearchParams(window.location.search).has('code');
     initialHadAuthCodeRef.current = hadAuthCode;
@@ -321,12 +350,15 @@ export function App() {
       setReenriching(false);
     };
 
-    const unsubscribe = onAuthChanged((user, event) => {
-      syncAuthUser(user, event);
-    });
+    void loadSupabase()
+      .then(async ({ getVerifiedUser, onAuthChanged }) => {
+        if (!active) return;
+        const unsub = onAuthChanged((user, event) => {
+          syncAuthUser(user, event);
+        });
+        unsubscribe = unsub;
 
-    void getVerifiedUser()
-      .then((user) => {
+        const user = await getVerifiedUser();
         if (!active) return;
         if (user) {
           syncAuthUser(user);
@@ -357,9 +389,9 @@ export function App() {
 
     return () => {
       active = false;
-      unsubscribe();
+      unsubscribe?.();
     };
-  }, [loadCloudEntries, loadUserProfile, showToast]);
+  }, [shouldInitAuth, loadCloudEntries, loadUserProfile, showToast]);
 
   useEffect(() => {
     const syncLegalFromHash = () => {
@@ -487,6 +519,7 @@ export function App() {
 
     if (editingEntry) {
       if (!isDemoMode && isSupabaseConfigured && userEmail) {
+        const { updateWatchLogById } = await loadSupabase();
         const updated = await updateWatchLogById(editingEntry.id, editingEntry, payload);
         setEntries((prev) => prev.map((e) => (e.id === editingEntry.id ? updated : e)));
         if (isValidYear && selectedYear !== 'all') {
@@ -529,6 +562,7 @@ export function App() {
     }
 
     if (!isDemoMode && isSupabaseConfigured && userEmail) {
+      const { insertManualWatchLog } = await loadSupabase();
       const saved = await insertManualWatchLog(payload);
       setEntries((prev) => [saved, ...prev]);
       if (isValidYear && selectedYear !== 'all') {
@@ -593,6 +627,7 @@ export function App() {
     }
   ): Promise<ApplyImportPlanResult> => {
     if (!isDemoMode && isSupabaseConfigured && userEmail) {
+      const { applyImportPlanToSupabase } = await loadSupabase();
       const result = await applyImportPlanToSupabase(plan, options?.onProgress);
       await loadCloudEntries();
       const stats = options?.tmdbStats;
@@ -614,6 +649,7 @@ export function App() {
     }
 
     const replaceDemo = Boolean(options?.replaceDemo);
+    const { applyImportPlanLocally } = await import('./lib/importReconciler');
     const nextEntries = applyImportPlanLocally(entries, plan, moviesById, replaceDemo);
     setEntries(nextEntries);
     setDemoWasModified(true);
@@ -641,6 +677,7 @@ export function App() {
   const handleDeleteEntry = async (id: string) => {
     if (!isDemoMode && isSupabaseConfigured && userEmail) {
       try {
+        const { deleteWatchLogById } = await loadSupabase();
         await deleteWatchLogById(id);
         setEntries((prev) => prev.filter((e) => e.id !== id));
         showToast('Запись удалена.');
@@ -661,6 +698,7 @@ export function App() {
 
     if (!isDemoMode && isSupabaseConfigured && userEmail) {
       try {
+        const { deleteWatchLogsByIds } = await loadSupabase();
         const deletedCount = await deleteWatchLogsByIds(ids);
         setEntries((prev) => prev.filter((e) => !idSet.has(e.id)));
         showToast(`Удалено записей: ${deletedCount}.`);
@@ -692,6 +730,7 @@ export function App() {
   const handleDeleteAllEntries = async () => {
     if (!isDemoMode && isSupabaseConfigured && userEmail) {
       try {
+        const { deleteAllWatchLogs } = await loadSupabase();
         await deleteAllWatchLogs();
         setEntries([]);
         showToast('Весь журнал просмотров удалён.');
@@ -715,6 +754,7 @@ export function App() {
     setReenrichReport(null);
 
     try {
+      const { reenrichUserMovies } = await loadSupabase();
       const report = await reenrichUserMovies(pendingEnrichMovieIds, (done, total) => {
         setReenrichProgress({ done, total });
       });
@@ -743,7 +783,9 @@ export function App() {
       saveUserSettings(next);
       applyThemeToDocument(next.theme, next.accent);
       if (!isDemoMode && isSupabaseConfigured && userEmail) {
-        void updateUserPreferences(next).catch(() => undefined);
+        void import('./lib/profileService')
+          .then((m) => m.updateUserPreferences(next))
+          .catch(() => undefined);
       }
     },
     [isDemoMode, userEmail]
@@ -751,6 +793,7 @@ export function App() {
 
   const handleSignOut = useCallback(async () => {
     try {
+      const { signOutAccount } = await loadSupabase();
       await signOutAccount();
       showToast('Вы вышли из аккаунта.');
     } catch (err) {
@@ -781,6 +824,9 @@ export function App() {
           : `Архив ${selectedYear} года · ${getDaysInYear(selectedYear)} / ${getDaysInYear(selectedYear)} дней`;
 
   const openAuthModal = useCallback((mode: 'login' | 'register' = 'login') => {
+    if (isSupabaseConfigured) {
+      setShouldInitAuth(true);
+    }
     setAuthModalInitialMode(mode);
     setAuthModalOpen(true);
   }, []);
@@ -876,32 +922,34 @@ export function App() {
               </div>
 
               <Tier1KpiSection kpis={kpis} selectedYear={selectedYear} />
-              <Tier2DynamicsSection
-                cumulativeData={cumulativeData}
-                indexTrajectory={indexTrajectory}
-                selectedYear={selectedYear}
-                comparisonYears={comparisonYears}
-                journalYears={journalYears}
-              />
-              <Tier3RhythmSection
-                monthlyData={monthlyData}
-                dayOfWeek={dayOfWeek}
-                timeOfDay={timeOfDay}
-                selectedYear={selectedYear}
-                comparisonYears={comparisonYears}
-                journalYears={journalYears}
-              />
-              <Tier4DeepAnalyticsSection
-                heatmap={heatmap}
-                ratings={ratings}
-                releaseEras={releaseEras}
-                runtime={runtime}
-                tasteDirectors={tasteDirectors}
-                tasteCountries={tasteCountries}
-                tasteGenres={tasteGenres}
-                selectedYear={selectedYear}
-                ratingFormat={userSettings.ratingFormat}
-              />
+              <Suspense fallback={null}>
+                <Tier2DynamicsSection
+                  cumulativeData={cumulativeData}
+                  indexTrajectory={indexTrajectory}
+                  selectedYear={selectedYear}
+                  comparisonYears={comparisonYears}
+                  journalYears={journalYears}
+                />
+                <Tier3RhythmSection
+                  monthlyData={monthlyData}
+                  dayOfWeek={dayOfWeek}
+                  timeOfDay={timeOfDay}
+                  selectedYear={selectedYear}
+                  comparisonYears={comparisonYears}
+                  journalYears={journalYears}
+                />
+                <Tier4DeepAnalyticsSection
+                  heatmap={heatmap}
+                  ratings={ratings}
+                  releaseEras={releaseEras}
+                  runtime={runtime}
+                  tasteDirectors={tasteDirectors}
+                  tasteCountries={tasteCountries}
+                  tasteGenres={tasteGenres}
+                  selectedYear={selectedYear}
+                  ratingFormat={userSettings.ratingFormat}
+                />
+              </Suspense>
               <JournalSection
                 entries={entries}
                 selectedYear={selectedYear}
@@ -994,96 +1042,116 @@ export function App() {
         </div>
       )}
 
-      <AddWatchModal
-        open={addModalOpen}
-        onClose={() => {
-          setAddModalOpen(false);
-          setEditingEntry(null);
-          setAddModalInitialTab('manual');
-        }}
-        onSave={handleSaveWatch}
-        isDemoMode={isDemoMode}
-        initialEntry={editingEntry}
-        initialTab={addModalInitialTab}
-        ratingFormat={userSettings.ratingFormat}
-        existingEntries={entries}
-        onApplyImportPlan={handleApplyImportPlan}
-      />
-      <DuplicateCleanupModal
-        open={duplicateCleanupOpen}
-        onClose={() => setDuplicateCleanupOpen(false)}
-        entries={entries}
-        ratingFormat={userSettings.ratingFormat}
-        onApplyImportPlan={handleApplyImportPlan}
-      />
-      <SettingsModal
-        open={settingsModalOpen}
-        onClose={() => setSettingsModalOpen(false)}
-        settings={userSettings}
-        onUpdateSettings={handleUpdateSettings}
-        isDemoMode={isDemoMode}
-        demoWasModified={demoWasModified}
-        userEmail={userEmail}
-        userNickname={userNickname}
-        entriesCount={entries.length}
-        pendingEnrichCount={pendingEnrichMovieIds.length}
-        unmatchedCount={unmatchedMovieCount}
-        reenriching={reenriching}
-        reenrichProgress={reenrichProgress}
-        reenrichReport={reenrichReport}
-        onExportJson={() => {
-          exportWatchEntriesAsJson(entries);
-          showToast('Журнал экспортирован в JSON.');
-        }}
-        onExportCsv={() => {
-          exportWatchEntriesAsCsv(entries);
-          showToast('Журнал экспортирован в CSV.');
-        }}
-        onOpenImportModal={() => {
-          setEditingEntry(null);
-          setAddModalInitialTab('import');
-          setAddModalOpen(true);
-        }}
-        onOpenDuplicateCleanup={() => setDuplicateCleanupOpen(true)}
-        onReenrichMovies={() => void handleReenrichMovies()}
-        onDeleteAllEntries={handleDeleteAllEntries}
-        onResetDemo={handleResetDemo}
-      />
-      <LegalModal tab={legalTab} onChangeTab={openLegalModal} onClose={closeLegalModal} />
-      <AuthModal
-        open={authModalOpen}
-        onClose={() => {
-          setAuthModalOpen(false);
-          setAuthNotice(null);
-        }}
-        userEmail={userEmail}
-        userNickname={userNickname}
-        watchCount={entries.length}
-        uniqueFilmsCount={kpis.allTimeUnique}
-        isPasswordRecovery={isPasswordRecovery}
-        initialMode={authModalInitialMode}
-        initialNotice={authNotice}
-        onNicknameUpdated={(next) => {
-          setUserNickname(next);
-          showToast(next ? `Никнейм «${next}» сохранён.` : 'Никнейм удалён.');
-        }}
-        onAuthSuccess={() => {
-          setAuthNotice(null);
-          void loadCloudEntries();
-        }}
-        onPasswordRecoveryComplete={() => {
-          setIsPasswordRecovery(false);
-          setAuthModalOpen(false);
-          setAuthNotice(null);
-          void loadCloudEntries();
-        }}
-        onCancelPasswordRecovery={() => {
-          void signOutAccount();
-          setIsPasswordRecovery(false);
-          setAuthModalOpen(false);
-          setAuthNotice(null);
-        }}
-      />
+      {addModalOpen && (
+        <Suspense fallback={null}>
+          <AddWatchModal
+            open={addModalOpen}
+            onClose={() => {
+              setAddModalOpen(false);
+              setEditingEntry(null);
+              setAddModalInitialTab('manual');
+            }}
+            onSave={handleSaveWatch}
+            isDemoMode={isDemoMode}
+            initialEntry={editingEntry}
+            initialTab={addModalInitialTab}
+            ratingFormat={userSettings.ratingFormat}
+            existingEntries={entries}
+            onApplyImportPlan={handleApplyImportPlan}
+          />
+        </Suspense>
+      )}
+      {duplicateCleanupOpen && (
+        <Suspense fallback={null}>
+          <DuplicateCleanupModal
+            open={duplicateCleanupOpen}
+            onClose={() => setDuplicateCleanupOpen(false)}
+            entries={entries}
+            ratingFormat={userSettings.ratingFormat}
+            onApplyImportPlan={handleApplyImportPlan}
+          />
+        </Suspense>
+      )}
+      {settingsModalOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsModalOpen}
+            onClose={() => setSettingsModalOpen(false)}
+            settings={userSettings}
+            onUpdateSettings={handleUpdateSettings}
+            isDemoMode={isDemoMode}
+            demoWasModified={demoWasModified}
+            userEmail={userEmail}
+            userNickname={userNickname}
+            entriesCount={entries.length}
+            pendingEnrichCount={pendingEnrichMovieIds.length}
+            unmatchedCount={unmatchedMovieCount}
+            reenriching={reenriching}
+            reenrichProgress={reenrichProgress}
+            reenrichReport={reenrichReport}
+            onExportJson={() => {
+              exportWatchEntriesAsJson(entries);
+              showToast('Журнал экспортирован в JSON.');
+            }}
+            onExportCsv={() => {
+              exportWatchEntriesAsCsv(entries);
+              showToast('Журнал экспортирован в CSV.');
+            }}
+            onOpenImportModal={() => {
+              setEditingEntry(null);
+              setAddModalInitialTab('import');
+              setAddModalOpen(true);
+            }}
+            onOpenDuplicateCleanup={() => setDuplicateCleanupOpen(true)}
+            onReenrichMovies={() => void handleReenrichMovies()}
+            onDeleteAllEntries={handleDeleteAllEntries}
+            onResetDemo={handleResetDemo}
+          />
+        </Suspense>
+      )}
+      {legalTab !== null && (
+        <Suspense fallback={null}>
+          <LegalModal tab={legalTab} onChangeTab={openLegalModal} onClose={closeLegalModal} />
+        </Suspense>
+      )}
+      {authModalOpen && (
+        <Suspense fallback={null}>
+          <AuthModal
+            open={authModalOpen}
+            onClose={() => {
+              setAuthModalOpen(false);
+              setAuthNotice(null);
+            }}
+            userEmail={userEmail}
+            userNickname={userNickname}
+            watchCount={entries.length}
+            uniqueFilmsCount={kpis.allTimeUnique}
+            isPasswordRecovery={isPasswordRecovery}
+            initialMode={authModalInitialMode}
+            initialNotice={authNotice}
+            onNicknameUpdated={(next) => {
+              setUserNickname(next);
+              showToast(next ? `Никнейм «${next}» сохранён.` : 'Никнейм удалён.');
+            }}
+            onAuthSuccess={() => {
+              setAuthNotice(null);
+              void loadCloudEntries();
+            }}
+            onPasswordRecoveryComplete={() => {
+              setIsPasswordRecovery(false);
+              setAuthModalOpen(false);
+              setAuthNotice(null);
+              void loadCloudEntries();
+            }}
+            onCancelPasswordRecovery={() => {
+              void loadSupabase().then((m) => m.signOutAccount());
+              setIsPasswordRecovery(false);
+              setAuthModalOpen(false);
+              setAuthNotice(null);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

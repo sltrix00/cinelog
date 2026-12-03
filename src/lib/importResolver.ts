@@ -6,10 +6,8 @@ import type {
   WatchEntry,
 } from '../types/cinelog';
 import { DEMO_MOVIE_CATALOG } from './demoData';
-import {
-  resolveMoviesBatchViaProxy,
-  type ResolveBatchMovieDescriptor,
-} from './supabase';
+import type { ResolveBatchMovieDescriptor } from './supabase';
+import { loadSupabase } from './supabaseConfig';
 import {
   buildFallbackFilmKey,
   getCanonicalFilmKey,
@@ -235,7 +233,9 @@ export async function resolveImportRows(
   const throttleWindowMs = options.throttleWindowMs ?? 60_500;
   const nowFn = options.nowFn ?? (() => Date.now());
   const sleepFn = options.sleepFn ?? defaultCancellableSleep;
-  const resolveBatchFn = options.resolveBatchFn ?? resolveMoviesBatchViaProxy;
+  const resolveBatchFn: ResolveBatchFn =
+    options.resolveBatchFn ??
+    (async (items) => (await loadSupabase()).resolveMoviesBatchViaProxy(items));
 
   const isCancelled = () => Boolean(options.signal?.aborted || options.shouldCancel?.());
 

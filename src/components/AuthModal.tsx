@@ -25,16 +25,7 @@ import {
   maskEmailAsPassword,
   validateNicknameInput,
 } from '../lib/headerHelpers';
-import { updateUserNickname } from '../lib/profileService';
-import {
-  isSupabaseConfigured,
-  resetPasswordByEmail,
-  signInWithEmail,
-  signInWithGoogle,
-  signOutAccount,
-  signUpWithEmail,
-  updateAccountPassword,
-} from '../lib/supabase';
+import { isSupabaseConfigured, loadSupabase } from '../lib/supabaseConfig';
 import { useModalA11y } from './useModalA11y';
 
 interface AuthModalProps {
@@ -261,6 +252,7 @@ export function AuthModal({
     setLoading(true);
     setMessage(null);
     try {
+      const { resetPasswordByEmail, signInWithEmail, signUpWithEmail } = await loadSupabase();
       if (mode === 'login') {
         const { error } = await signInWithEmail(email.trim(), password);
         if (error) throw error;
@@ -369,6 +361,7 @@ export function AuthModal({
     setLoading(true);
     setMessage(null);
     try {
+      const { updateAccountPassword } = await loadSupabase();
       const { error } = await updateAccountPassword(newPassword);
       if (error) throw error;
       setNewPassword('');
@@ -394,6 +387,7 @@ export function AuthModal({
     setGoogleLoading(true);
     setMessage(null);
     try {
+      const { signInWithGoogle } = await loadSupabase();
       const { error } = await signInWithGoogle();
       if (error) {
         setMessage({ type: 'error', text: localizeAuthError(error.message) });
@@ -410,6 +404,7 @@ export function AuthModal({
     setLoggingOut(true);
     setMessage(null);
     try {
+      const { signOutAccount } = await loadSupabase();
       await signOutAccount();
       handleClose();
     } catch (err) {
@@ -440,6 +435,7 @@ export function AuthModal({
     setSavingNickname(true);
     setMessage(null);
     try {
+      const { updateUserNickname } = await import('../lib/profileService');
       const saved = await updateUserNickname(nicknameDraft);
       setNicknameDraft(saved ?? '');
       onNicknameUpdated?.(saved);

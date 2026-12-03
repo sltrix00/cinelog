@@ -53,10 +53,27 @@ export default defineConfig(({ mode }) => {
     build: {
       rollupOptions: {
         output: {
-          manualChunks: {
-            react: ['react', 'react-dom'],
-            charts: ['recharts'],
-            supabase: ['@supabase/supabase-js'],
+          manualChunks(id) {
+            const normalized = id.replace(/\\/g, '/');
+            if (!normalized.includes('/node_modules/')) return undefined;
+            if (
+              normalized.includes('/recharts/') ||
+              normalized.includes('/d3-') ||
+              normalized.includes('/victory-vendor/')
+            ) {
+              return 'charts';
+            }
+            if (normalized.includes('/@supabase/')) {
+              return 'supabase';
+            }
+            if (
+              normalized.includes('/react-dom/') ||
+              normalized.includes('/react/') ||
+              normalized.includes('/scheduler/')
+            ) {
+              return 'react-vendor';
+            }
+            return undefined;
           },
         },
       },

@@ -1,8 +1,9 @@
 import { validateNicknameInput } from './headerHelpers';
 import { sanitizeUserSettings, type UserSettings } from './settings';
-import { supabase } from './supabase';
+import { loadSupabase } from './supabaseConfig';
 
 export async function updateUserNickname(rawNickname: string): Promise<string | null> {
+  const { supabase } = await loadSupabase();
   if (!supabase) {
     throw new Error('Supabase не настроен.');
   }
@@ -44,6 +45,7 @@ export async function updateUserNickname(rawNickname: string): Promise<string | 
 }
 
 export async function updateUserPreferences(settings: UserSettings): Promise<void> {
+  const { supabase } = await loadSupabase();
   if (!supabase) return;
 
   const { data: userData, error: userError } = await supabase.auth.getUser();
