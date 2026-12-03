@@ -37,7 +37,20 @@ export const MONTHS_RU_GEN = [
 ] as const;
 
 export const MONTH_STARTS_NONLEAP = [1, 32, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335] as const;
+export const MONTH_STARTS_LEAP = [1, 32, 61, 92, 122, 153, 183, 214, 245, 275, 306, 336] as const;
 export const DOW_LABELS_RU = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'] as const;
+
+export function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+export function getDaysInYear(year: number): number {
+  return isLeapYear(year) ? 366 : 365;
+}
+
+export function getMonthStartsForYear(year: number): readonly number[] {
+  return isLeapYear(year) ? MONTH_STARTS_LEAP : MONTH_STARTS_NONLEAP;
+}
 
 export const DEFAULT_REFERENCE_DATE: ReferenceDateContext = {
   year: SIM_YEAR,
@@ -153,15 +166,54 @@ export function getEffectiveRuntime(entry: WatchEntry): number {
   return entry.runtime_override_minutes ?? entry.runtime_minutes ?? 0;
 }
 
-export function getReferenceDateForToday(): ReferenceDateContext {
+function resolveDatePartsInTimeZone(
+  date: Date,
+  timeZone?: string | null
+): { year: number; monthIndex: number; day: number } | null {
+  const tz = typeof timeZone === 'string' ? timeZone.trim() : '';
+  if (!tz) return null;
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const y = Number.parseInt(parts.find((p) => p.type === 'year')?.value ?? '', 10);
+    const m = Number.parseInt(parts.find((p) => p.type === 'month')?.value ?? '', 10);
+    const d = Number.parseInt(parts.find((p) => p.type === 'day')?.value ?? '', 10);
+    if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) {
+      return null;
+    }
+    return { year: y, monthIndex: m - 1, day: d };
+  } catch {
+    return null;
+  }
+}
+
+export function formatLocalIsoDate(date: Date = new Date(), timeZone?: string | null): string {
+  const zoned = resolveDatePartsInTimeZone(date, timeZone);
+  const year = zoned ? zoned.year : date.getFullYear();
+  const monthIndex = zoned ? zoned.monthIndex : date.getMonth();
+  const day = zoned ? zoned.day : date.getDate();
+  return `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+export function getReferenceDateForToday(timeZone?: string | null): ReferenceDateContext {
   const now = new Date();
-  const year = now.getFullYear();
-  const monthIndex = now.getMonth();
-  const day = now.getDate();
+  const zoned = resolveDatePartsInTimeZone(now, timeZone);
+  const year = zoned ? zoned.year : now.getFullYear();
+  const monthIndex = zoned ? zoned.monthIndex : now.getMonth();
+  const day = zoned ? zoned.day : now.getDate();
   const startUtc = Date.UTC(year, 0, 1);
   const targetUtc = Date.UTC(year, monthIndex, day);
   const dayOfYear = Math.round((targetUtc - startUtc) / 86_400_000) + 1;
   return { year, monthIndex, day, dayOfYear };
+}
+
+function getIsoEpochDay(dateStr: string): number {
+  const { year, monthIndex, day } = parseIsoDateParts(dateStr);
+  return Math.floor(Date.UTC(year, monthIndex, day) / 86_400_000);
 }
 
 export function computeTier1KPIs(
@@ -201,29 +253,36 @@ export function computeTier1KPIs(
   const monthTotal = monthLogs.length;
   const monthRewatches = monthLogs.filter((e) => e.is_rewatch).length;
 
-  const refDoy = isCurrentRefYear ? refDate.dayOfYear : 365;
-  const weekLogs = periodYearLogs.filter((e) => {
-    const doy = getDayOfYear(e.watched_date);
-    return doy > refDoy - 7 && doy <= refDoy;
+  const refEpochDay = isCurrentRefYear
+    ? Math.floor(Date.UTC(refDate.year, refDate.monthIndex, refDate.day) / 86_400_000)
+    : Math.floor(Date.UTC(activeYearForPeriod, 11, 31) / 86_400_000);
+  const weekLogs = entries.filter((e) => {
+    const epochDay = getIsoEpochDay(e.watched_date);
+    return epochDay > refEpochDay - 7 && epochDay <= refEpochDay;
   });
   const weekTotal = weekLogs.length;
   const weekRewatches = weekLogs.filter((e) => e.is_rewatch).length;
 
   let daysElapsedYear: number;
   if (selectedYear === 'all') {
-    const distinctPastYears = new Set(
-      entries
-        .map((e) => parseIsoDateParts(e.watched_date).year)
-        .filter((y) => y < refDate.year)
-    );
-    daysElapsedYear = Math.max(1, distinctPastYears.size * 365 + refDate.dayOfYear);
+    const entryYears = entries
+      .map((e) => parseIsoDateParts(e.watched_date).year)
+      .filter((y) => Number.isInteger(y) && y >= 1888 && y <= refDate.year);
+    const minYear = entryYears.length > 0 ? Math.min(...entryYears) : refDate.year;
+    let totalDays = Math.max(1, refDate.dayOfYear);
+    for (let y = minYear; y < refDate.year; y++) {
+      totalDays += getDaysInYear(y);
+    }
+    daysElapsedYear = totalDays;
   } else {
-    daysElapsedYear = selectedYear === refDate.year ? Math.max(1, refDate.dayOfYear) : 365;
+    daysElapsedYear =
+      selectedYear === refDate.year ? Math.max(1, refDate.dayOfYear) : getDaysInYear(selectedYear);
   }
 
   const yearIndex = yearTotal / daysElapsedYear;
   const monthIndex = monthTotal / Math.max(1, monthDaysElapsed);
-  const yearProjection = selectedYear === refDate.year ? Math.round(yearIndex * 365) : null;
+  const yearProjection =
+    selectedYear === refDate.year ? Math.round(yearIndex * getDaysInYear(refDate.year)) : null;
 
   return {
     allTimeTotal,
@@ -252,22 +311,26 @@ export function computeTier1KPIs(
   };
 }
 
-export function getCumulativeArray365(entries: WatchEntry[], year: number): number[] {
-  const countsPerDay = new Array<number>(366).fill(0);
+function getCumulativeArrayForYear(entries: WatchEntry[], year: number, daysInYear: number): number[] {
+  const countsPerDay = new Array<number>(daysInYear + 1).fill(0);
   for (const entry of entries) {
     const { year: entryYear } = parseIsoDateParts(entry.watched_date);
     if (entryYear !== year) continue;
-    const doy = Math.min(365, Math.max(1, getDayOfYear(entry.watched_date)));
+    const doy = Math.min(daysInYear, Math.max(1, getDayOfYear(entry.watched_date)));
     countsPerDay[doy] += 1;
   }
 
   const cum: number[] = [];
   let sum = 0;
-  for (let d = 1; d <= 365; d++) {
+  for (let d = 1; d <= daysInYear; d++) {
     sum += countsPerDay[d];
     cum.push(sum);
   }
   return cum;
+}
+
+export function getCumulativeArray365(entries: WatchEntry[], year: number): number[] {
+  return getCumulativeArrayForYear(entries, year, 365);
 }
 
 export function extractJournalYears(
@@ -371,10 +434,6 @@ export function computeCumulativeComparison365(
     cumByYear.set(yr, getCumulativeArray365(entries, yr));
   }
 
-  const c2024 = cumByYear.get(2024) ?? getCumulativeArray365(entries, 2024);
-  const c2025 = cumByYear.get(2025) ?? getCumulativeArray365(entries, 2025);
-  const c2026 = cumByYear.get(2026) ?? getCumulativeArray365(entries, 2026);
-
   const latestYear = sortedYears.length > 0 ? sortedYears[sortedYears.length - 1] : null;
   const prevYear = sortedYears.length > 1 ? sortedYears[sortedYears.length - 2] : null;
 
@@ -394,10 +453,6 @@ export function computeCumulativeComparison365(
       doy: d,
       dateLabel: `${formatDayOfYearRu(d)} · День ${d}`,
       monthTick: monthStartIdx !== -1 ? MONTHS_RU[monthStartIdx] : '',
-      y2024: c2024[idx],
-      y2025: c2025[idx],
-      y2026: c2026[idx],
-      yoyDelta26vs25: c2026[idx] - c2025[idx],
       byYear,
       yoyDelta,
       latestYear,
@@ -426,21 +481,22 @@ export function computeViewingIndexTrajectory(
     const dailyFilmCounts: Array<{ year: number; doy: number; count: number }> = [];
     const countsByYear = new Map<number, number[]>();
     for (let y = minYear; y <= refDate.year; y++) {
-      countsByYear.set(y, new Array<number>(366).fill(0));
+      countsByYear.set(y, new Array<number>(getDaysInYear(y) + 1).fill(0));
     }
 
     for (const entry of entries) {
       const { year } = parseIsoDateParts(entry.watched_date);
       const arr = countsByYear.get(year);
       if (!arr) continue;
-      const doy = Math.min(365, Math.max(1, getDayOfYear(entry.watched_date)));
+      const daysInYear = getDaysInYear(year);
+      const doy = Math.min(daysInYear, Math.max(1, getDayOfYear(entry.watched_date)));
       if (year === refDate.year && doy > refDate.dayOfYear) continue;
       arr[doy] += 1;
     }
 
     for (let y = minYear; y <= refDate.year; y++) {
       const arr = countsByYear.get(y)!;
-      const maxD = y === refDate.year ? refDate.dayOfYear : 365;
+      const maxD = y === refDate.year ? refDate.dayOfYear : getDaysInYear(y);
       for (let d = 1; d <= maxD; d++) {
         dailyFilmCounts.push({ year: y, doy: d, count: arr[d] });
       }
@@ -489,8 +545,9 @@ export function computeViewingIndexTrajectory(
   }
 
   const targetYear = selectedYear;
-  const maxDoy = targetYear === refDate.year ? refDate.dayOfYear : 365;
-  const cumArr = getCumulativeArray365(entries, targetYear);
+  const daysInTargetYear = getDaysInYear(targetYear);
+  const maxDoy = targetYear === refDate.year ? refDate.dayOfYear : daysInTargetYear;
+  const cumArr = getCumulativeArrayForYear(entries, targetYear, daysInTargetYear);
 
   const points: IndexTrajectoryPoint[] = [];
   for (let d = 5; d <= maxDoy; d += 5) {
@@ -529,11 +586,6 @@ export function computeMonthlyByYear(
   for (const yr of sortedYears) {
     countsMap.set(yr, new Array<number>(12).fill(0));
   }
-  for (const fixedYr of [2024, 2025, 2026]) {
-    if (!countsMap.has(fixedYr)) {
-      countsMap.set(fixedYr, new Array<number>(12).fill(0));
-    }
-  }
 
   for (const entry of entries) {
     const { year, monthIndex } = parseIsoDateParts(entry.watched_date);
@@ -551,9 +603,6 @@ export function computeMonthlyByYear(
     return {
       month,
       monthIndex: idx,
-      y2024: countsMap.get(2024)?.[idx] ?? 0,
-      y2025: countsMap.get(2025)?.[idx] ?? 0,
-      y2026: countsMap.get(2026)?.[idx] ?? 0,
       byYear,
     };
   });
@@ -798,7 +847,7 @@ export function computeReleaseEras(
   selectedYear: YearFilter
 ): ReleaseErasSummary {
   const scoped = filterEntriesByYear(entries, selectedYear);
-  const labels = ['до 1980', '1980-е', '1990-е', '2000-е', '2010-е', '2020–2026'];
+  const labels = ['до 1980', '1980-е', '1990-е', '2000-е', '2010-е', '2020-е'];
   const colors = [
     'var(--era-1)',
     'var(--era-2)',

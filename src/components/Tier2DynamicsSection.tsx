@@ -14,6 +14,8 @@ import {
 } from 'recharts';
 import {
   filmWord,
+  getDaysInYear,
+  getMonthStartsForYear,
   MONTH_STARTS_NONLEAP,
   MONTHS_RU,
   resolveMonthlyLegendYears,
@@ -213,19 +215,23 @@ export function Tier2DynamicsSection({
   const maxTrajectoryDoy = indexTrajectory[indexTrajectory.length - 1]?.doy ?? 365;
   const allTimeMonthTicks: number[] = [];
   const allTimeYearBoundaries: number[] = [];
+  const allTimeTickLabels = new Map<number, string>();
   if (isAllYears && indexTrajectory.length > 0) {
-    const totalYears = Math.ceil(maxTrajectoryDoy / 365);
-    for (let yIdx = 0; yIdx < totalYears; yIdx++) {
-      const yearStartDoy = yIdx * 365 + 1;
-      if (yIdx > 0 && yearStartDoy <= maxTrajectoryDoy) {
+    let offset = 0;
+    for (let yr = allTimeStartYear; offset < maxTrajectoryDoy; yr++) {
+      const yearStartDoy = offset + 1;
+      if (yr > allTimeStartYear && yearStartDoy <= maxTrajectoryDoy) {
         allTimeYearBoundaries.push(yearStartDoy);
       }
-      for (const mStart of MONTH_STARTS_NONLEAP) {
-        const gDay = yIdx * 365 + mStart;
+      const monthStarts = getMonthStartsForYear(yr);
+      for (let mIdx = 0; mIdx < monthStarts.length; mIdx++) {
+        const gDay = offset + monthStarts[mIdx];
         if (gDay <= maxTrajectoryDoy) {
           allTimeMonthTicks.push(gDay);
+          allTimeTickLabels.set(gDay, mIdx === 0 ? `Янв ${yr}` : MONTHS_RU[mIdx]);
         }
       }
+      offset += getDaysInYear(yr);
     }
   }
 
@@ -423,14 +429,7 @@ export function Tier2DynamicsSection({
                   domain={[1, maxTrajectoryDoy]}
                   ticks={allTimeMonthTicks}
                   minTickGap={20}
-                  tickFormatter={(gDay: number) => {
-                    const yIdx = Math.floor((gDay - 1) / 365);
-                    const doyInYear = ((gDay - 1) % 365) + 1;
-                    const mIdx = (MONTH_STARTS_NONLEAP as readonly number[]).indexOf(doyInYear);
-                    if (mIdx === -1) return '';
-                    if (mIdx === 0) return `Янв ${allTimeStartYear + yIdx}`;
-                    return MONTHS_RU[mIdx];
-                  }}
+                  tickFormatter={(gDay: number) => allTimeTickLabels.get(gDay) ?? ''}
                   stroke="var(--chart-axis)"
                   tick={{ fill: 'var(--chart-tick)', fontSize: 11, fontFamily: 'var(--font-sans)' }}
                 />

@@ -102,10 +102,6 @@ export interface CumulativePoint365 {
   doy: number;
   dateLabel: string;
   monthTick: string;
-  y2024: number;
-  y2025: number;
-  y2026: number;
-  yoyDelta26vs25: number;
   byYear: Record<number, number>;
   yoyDelta: number | null;
   latestYear: number | null;
@@ -123,9 +119,6 @@ export interface IndexTrajectoryPoint {
 export interface MonthlyYearPoint {
   month: string;
   monthIndex: number;
-  y2024: number;
-  y2025: number;
-  y2026: number;
   byYear: Record<number, number>;
 }
 

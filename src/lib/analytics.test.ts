@@ -16,7 +16,11 @@ import {
   extractJournalYears,
   filmWord,
   filterEntriesByYear,
+  formatLocalIsoDate,
   getDayOfYear,
+  getDaysInYear,
+  getReferenceDateForToday,
+  isLeapYear,
   resolveComparisonYears,
   resolveMonthlyLegendYears,
   rewatchWord,
@@ -84,9 +88,9 @@ describe('Demo Dataset Parity (cinelog.html)', () => {
 
   it('produces exact monthly, day-of-week, time-of-day, rating, and runtime numbers', () => {
     const monthly = computeMonthlyByYear(DEMO_ENTRIES);
-    expect(monthly.map((m) => m.y2024)).toEqual([8, 6, 7, 7, 9, 5, 7, 7, 7, 7, 7, 7]);
-    expect(monthly.map((m) => m.y2025)).toEqual([9, 10, 7, 10, 7, 7, 12, 10, 6, 11, 8, 11]);
-    expect(monthly.map((m) => m.y2026)).toEqual([14, 11, 10, 10, 14, 9, 12, 11, 12, 13, 6, 0]);
+    expect(monthly.map((m) => m.byYear[2024])).toEqual([8, 6, 7, 7, 9, 5, 7, 7, 7, 7, 7, 7]);
+    expect(monthly.map((m) => m.byYear[2025])).toEqual([9, 10, 7, 10, 7, 7, 12, 10, 6, 11, 8, 11]);
+    expect(monthly.map((m) => m.byYear[2026])).toEqual([14, 11, 10, 10, 14, 9, 12, 11, 12, 13, 6, 0]);
 
     const dow2026 = computeDayOfWeekDistribution(DEMO_ENTRIES, 2026);
     expect(dow2026.points.map((p) => p.count)).toEqual([17, 13, 14, 19, 23, 17, 19]);
@@ -129,9 +133,9 @@ describe('Viewing Index, Cumulative 365 & Edge Cases', () => {
     const cum = computeCumulativeComparison365(DEMO_ENTRIES);
     expect(cum).toHaveLength(365);
     expect(cum[323].doy).toBe(324);
-    expect(cum[323].y2026).toBe(122);
-    expect(cum[364].y2026).toBe(122); // Flat plateau through Dec 31
-    expect(cum[323].yoyDelta26vs25).toBe(cum[323].y2026 - cum[323].y2025);
+    expect(cum[323].byYear[2026]).toBe(122);
+    expect(cum[364].byYear[2026]).toBe(122); // Flat plateau through Dec 31
+    expect(cum[323].yoyDelta).toBe(cum[323].byYear[2026] - cum[323].byYear[2025]);
 
     const trajectory = computeViewingIndexTrajectory(DEMO_ENTRIES, 2026, DEFAULT_REFERENCE_DATE);
     expect(trajectory[trajectory.length - 1].doy).toBe(324);
@@ -284,10 +288,70 @@ describe('Viewing Index, Cumulative 365 & Edge Cases', () => {
   it('computes all-time Viewing Index trajectory from earliest year through reference date', () => {
     const trajectoryAll = computeViewingIndexTrajectory(DEMO_ENTRIES, 'all', DEFAULT_REFERENCE_DATE);
     const lastPt = trajectoryAll[trajectoryAll.length - 1];
-    // 2024 (365) + 2025 (365) + 2026 day 324 = 1054 days, 314 total demo entries
-    expect(lastPt.doy).toBe(1054);
+    // 2024 leap year (366) + 2025 (365) + 2026 day 324 = 1055 days, 314 total demo entries
+    expect(lastPt.doy).toBe(1055);
     expect(lastPt.films).toBe(314);
-    expect(lastPt.index).toBe(+(314 / 1054).toFixed(2));
+    expect(lastPt.index).toBe(+(314 / 1055).toFixed(2));
+  });
+
+  it('counts rolling 7-day watches across New Year boundary (Jan 1-6)', () => {
+    const entries = [
+      makeCsvOnlyEntry({ id: '1', watched_date: '2025-12-28' }),
+      makeCsvOnlyEntry({ id: '2', watched_date: '2025-12-31', is_rewatch: true }),
+      makeCsvOnlyEntry({ id: '3', watched_date: '2026-01-02' }),
+    ];
+    const kpis = computeTier1KPIs(entries, 2026, {
+      year: 2026,
+      monthIndex: 0,
+      day: 3,
+      dayOfYear: 3,
+    });
+    expect(kpis.weekTotal).toBe(3);
+    expect(kpis.weekRewatches).toBe(1);
+    expect(kpis.yearTotal).toBe(1);
+  });
+
+  it('keeps All-Time KPI daysElapsedYear aligned with trajectory across gap years and leap years', () => {
+    expect(isLeapYear(2024)).toBe(true);
+    expect(isLeapYear(2100)).toBe(false);
+    expect(getDaysInYear(2024)).toBe(366);
+    expect(getDaysInYear(2025)).toBe(365);
+
+    const gapEntries = [
+      makeCsvOnlyEntry({ id: '1', watched_date: '2023-12-10' }),
+      makeCsvOnlyEntry({ id: '2', watched_date: '2026-01-10' }),
+    ];
+    const refJan10 = { year: 2026, monthIndex: 0, day: 10, dayOfYear: 10 };
+    const kpis = computeTier1KPIs(gapEntries, 'all', refJan10);
+    const trajectory = computeViewingIndexTrajectory(gapEntries, 'all', refJan10);
+    // 2023 (365) + gap 2024 (366) + gap 2025 (365) + 10 days in 2026 = 1106
+    expect(kpis.daysElapsedYear).toBe(1106);
+    expect(trajectory[trajectory.length - 1].doy).toBe(1106);
+
+    const leapRef = { year: 2024, monthIndex: 11, day: 31, dayOfYear: 366 };
+    const leapEntries = [makeCsvOnlyEntry({ id: '3', watched_date: '2024-12-31' })];
+    const leapTrajectory = computeViewingIndexTrajectory(leapEntries, 2024, leapRef);
+    expect(leapTrajectory[leapTrajectory.length - 1].doy).toBe(366);
+    expect(leapTrajectory[leapTrajectory.length - 1].films).toBe(1);
+  });
+
+  it('uses open-ended 2020-е label in release eras', () => {
+    const eras = computeReleaseEras([makeCsvOnlyEntry({ release_year: 2027 })], 2026);
+    expect(eras.points[eras.points.length - 1].label).toBe('2020-е');
+    expect(eras.points[eras.points.length - 1].count).toBe(1);
+  });
+
+  it('resolves reference date and ISO date in provided IANA timezone with safe fallback', () => {
+    const fixed = new Date('2026-05-10T22:30:00Z');
+    expect(formatLocalIsoDate(fixed, 'UTC')).toBe('2026-05-10');
+    expect(formatLocalIsoDate(fixed, 'Asia/Tokyo')).toBe('2026-05-11');
+    expect(formatLocalIsoDate(fixed, 'Invalid/Zone')).toBe(formatLocalIsoDate(fixed));
+
+    const validRef = getReferenceDateForToday('UTC');
+    expect(validRef.year).toBeGreaterThanOrEqual(2024);
+    expect(validRef.dayOfYear).toBeGreaterThanOrEqual(1);
+    const fallbackRef = getReferenceDateForToday('Not/A_Zone');
+    expect(fallbackRef.dayOfYear).toBeGreaterThanOrEqual(1);
   });
 
   it('extracts sorted unique journal years and handles interactive monthly year toggling (max 4, ascending)', () => {
