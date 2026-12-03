@@ -1,5 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { createClient } from 'npm:@supabase/supabase-js@2.119.2';
+import { createClient } from '@supabase/supabase-js';
 import {
   buildSearchAttempts,
   localizeCountries,
@@ -10,6 +10,15 @@ import {
   sanitizeFormulaPrefix,
   type TmdbSearchCandidate,
 } from './matching.ts';
+import {
+  escapeIlikePattern,
+  getClientIp,
+  getCorsContext,
+  hasPostgrestIlikeWildcard,
+  hasValidJwtClaimsPreview,
+  resolveAllowedOrigins,
+  UUID_REGEX,
+} from './security.ts';
 
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 const TMDB_POSTER_BASE = 'https://image.tmdb.org/t/p/w342';
@@ -20,63 +29,22 @@ const PUBLIC_MOVIE_COLUMNS =
   'id, tmdb_id, imdb_id, title, original_title, release_year, runtime_minutes, genres, directors, countries, poster_url, created_at, updated_at';
 const INTERNAL_MOVIE_COLUMNS = `${PUBLIC_MOVIE_COLUMNS}, created_by`;
 const ALLOWED_SEARCH_LANGUAGES = new Set(['ru-RU', 'en-US']);
-const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_WINDOW_SECONDS = 60;
+const RATE_LIMIT_WINDOW_MS = RATE_LIMIT_WINDOW_SECONDS * 1000;
 const RATE_LIMIT_MAX_REQUESTS = 120;
 const HEAVY_RATE_LIMIT_MAX_REQUESTS = 35;
 const IP_RATE_LIMIT_MAX_REQUESTS = 180;
+const TMDB_WRITE_DAILY_WINDOW_SECONDS = 86_400;
+const TMDB_WRITE_DAILY_MAX = 500;
+const TMDB_API_MINUTE_MAX = 300;
 const MAX_REQUEST_BODY_BYTES = 262_144; // 256 KB
 const MAX_PG_INT4 = 2_147_483_647;
 const userRequestTimestamps = new Map<string, number[]>();
 const heavyRequestTimestamps = new Map<string, number[]>();
 const ipRequestTimestamps = new Map<string, number[]>();
+const tmdbWriteTimestamps = new Map<string, number[]>();
+const tmdbApiTimestamps = new Map<string, number[]>();
 let warnedLegacyApiKey = false;
-
-const DEFAULT_ALLOWED_ORIGINS = [
-  'https://sltrix00.github.io',
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'https://localhost:5173',
-  'http://localhost:4173',
-  'http://127.0.0.1:4173',
-];
-
-function getAllowedOrigins(): Set<string> {
-  const extra = (Deno.env.get('ALLOWED_CORS_ORIGINS') ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return new Set([...DEFAULT_ALLOWED_ORIGINS, ...extra]);
-}
-
-function getCorsContext(req: Request): { allowed: boolean; headers: Record<string, string> } {
-  const origin = req.headers.get('Origin');
-  if (!origin) {
-    return {
-      allowed: true,
-      headers: {
-        'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-        'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      },
-    };
-  }
-
-  if (getAllowedOrigins().has(origin)) {
-    return {
-      allowed: true,
-      headers: {
-        'Access-Control-Allow-Origin': origin,
-        Vary: 'Origin',
-        'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-        'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      },
-    };
-  }
-
-  return {
-    allowed: false,
-    headers: { Vary: 'Origin' },
-  };
-}
 
 function logSecurityEvent(event: string, meta: Record<string, unknown> = {}): void {
   console.info(
@@ -144,7 +112,6 @@ interface SearchRequest {
 interface EnrichRequest {
   action: 'enrich';
   tmdbId: number;
-  language?: string;
 }
 
 interface BatchItem {
@@ -161,13 +128,11 @@ interface BatchItem {
 interface ResolveBatchRequest {
   action: 'resolve_batch';
   items: BatchItem[];
-  language?: string;
 }
 
 interface ReenrichUnmatchedRequest {
   action: 'reenrich_unmatched';
   movieIds?: string[];
-  language?: string;
   limit?: number;
 }
 
@@ -221,10 +186,6 @@ function isTmdbConfigured(): boolean {
   return Boolean(getEnv('TMDB_READ_ACCESS_TOKEN').trim() || getEnv('TMDB_API_KEY').trim());
 }
 
-export function escapeIlikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
 function parsePositiveInt4(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= MAX_PG_INT4
     ? value
@@ -254,20 +215,20 @@ function resolveSearchLanguage(lang?: unknown): string {
 
 function checkSlidingRateLimit(
   store: Map<string, number[]>,
-  userId: string,
+  bucketKey: string,
   maxRequests: number,
   windowMs = RATE_LIMIT_WINDOW_MS
 ): boolean {
   const now = Date.now();
   const cutoff = now - windowMs;
-  const existing = store.get(userId) ?? [];
+  const existing = store.get(bucketKey) ?? [];
   const recent = existing.filter((ts) => ts > cutoff);
   if (recent.length >= maxRequests) {
-    store.set(userId, recent);
+    store.set(bucketKey, recent);
     return true;
   }
   recent.push(now);
-  store.set(userId, recent);
+  store.set(bucketKey, recent);
   if (store.size > 1000) {
     for (const [uid, times] of store.entries()) {
       const active = times.filter((ts) => ts > cutoff);
@@ -276,6 +237,32 @@ function checkSlidingRateLimit(
     }
   }
   return false;
+}
+
+async function consumeRateLimit(
+  serviceClient: ReturnType<typeof getServiceClient> | null,
+  fallbackStore: Map<string, number[]>,
+  bucketKey: string,
+  maxRequests: number,
+  windowSeconds: number,
+  cost = 1
+): Promise<boolean> {
+  if (serviceClient) {
+    try {
+      const { data, error } = await serviceClient.rpc('consume_proxy_rate_limit', {
+        p_bucket_key: bucketKey,
+        p_limit: maxRequests,
+        p_window_seconds: windowSeconds,
+        p_cost: cost,
+      });
+      if (!error && typeof data === 'boolean') {
+        return !data;
+      }
+    } catch {
+      // Fall back to isolate memory if RPC is temporarily unavailable or not yet migrated
+    }
+  }
+  return checkSlidingRateLimit(fallbackStore, bucketKey, maxRequests, windowSeconds * 1000);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -295,9 +282,15 @@ function isFatalTmdbError(err: unknown): err is TmdbApiError {
   return err instanceof TmdbApiError && (err.code === 'TMDB_NOT_CONFIGURED' || err.code === 'TMDB_AUTH_ERROR');
 }
 
+interface TmdbBudgetContext {
+  serviceClient?: ReturnType<typeof getServiceClient> | null;
+  userId?: string;
+}
+
 async function tmdbFetch<T>(
   path: string,
-  params: Record<string, string | number | undefined> = {}
+  params: Record<string, string | number | undefined> = {},
+  budget?: TmdbBudgetContext
 ): Promise<T> {
   const readToken = getEnv('TMDB_READ_ACCESS_TOKEN').trim();
   const apiKey = getEnv('TMDB_API_KEY').trim();
@@ -306,6 +299,24 @@ async function tmdbFetch<T>(
       'TMDB_NOT_CONFIGURED',
       'TMDB_NOT_CONFIGURED: Сервис распознавания TMDB временно не настроен.'
     );
+  }
+
+  if (budget?.userId) {
+    const limited = await consumeRateLimit(
+      budget.serviceClient ?? null,
+      tmdbApiTimestamps,
+      `tmdb_api:${budget.userId}`,
+      TMDB_API_MINUTE_MAX,
+      RATE_LIMIT_WINDOW_SECONDS
+    );
+    if (limited) {
+      logSecurityEvent('rate_limited', { userId: budget.userId, scope: 'tmdb_api' });
+      throw new TmdbApiError(
+        'TMDB_RATE_LIMITED',
+        'Превышен минутный лимит обращений к TMDB API. Подождите минуту и повторите попытку.',
+        429
+      );
+    }
   }
 
   const url = new URL(`${TMDB_BASE_URL}${path}`);
@@ -397,58 +408,6 @@ function formatMovieLabel(title: string, year?: number | null): string {
   return year ? `${clean} (${year})` : clean;
 }
 
-function getClientIp(req: Request): string {
-  const cfIp = req.headers.get('cf-connecting-ip')?.trim();
-  if (cfIp) return cfIp;
-  const xff = req.headers.get('x-forwarded-for');
-  if (xff) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return 'unknown';
-}
-
-function decodeBase64UrlSegment(segment: string): string | null {
-  try {
-    const padded = segment.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(segment.length / 4) * 4, '=');
-    return atob(padded);
-  } catch {
-    return null;
-  }
-}
-
-function hasValidJwtClaimsPreview(token: string): boolean {
-  const parts = token.split('.');
-  if (parts.length !== 3) return false;
-
-  const headerRaw = decodeBase64UrlSegment(parts[0]);
-  const payloadRaw = decodeBase64UrlSegment(parts[1]);
-  if (!headerRaw || !payloadRaw) return false;
-
-  try {
-    const header = JSON.parse(headerRaw) as Record<string, unknown>;
-    const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
-    if (!header || typeof header !== 'object' || typeof header.alg !== 'string' || !header.alg.trim()) {
-      return false;
-    }
-    if (!payload || typeof payload !== 'object') {
-      return false;
-    }
-    if (typeof payload.sub !== 'string' || !UUID_REGEX.test(payload.sub)) {
-      return false;
-    }
-    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp * 1000 <= Date.now() - 5000) {
-      return false;
-    }
-    if (payload.role !== undefined && payload.role !== 'authenticated') {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function readBoundedRequestBody(
   req: Request,
   maxBytes: number
@@ -507,15 +466,21 @@ async function verifyCaller(req: Request): Promise<{ userId: string } | null> {
   return { userId: userMeta.id };
 }
 
-function getServiceClient() {
+function tryGetServiceClient(): ReturnType<typeof getServiceClient> | null {
   const supabaseUrl = getEnv('SUPABASE_URL');
   const serviceKey = resolveNamedApiKey('SUPABASE_SECRET_KEYS', ['SUPABASE_SECRET_KEY', 'SUPABASE_SERVICE_ROLE_KEY']);
-  if (!supabaseUrl || !serviceKey) {
-    throw new Error('SUPABASE_SECRET_KEYS / SUPABASE_SERVICE_ROLE_KEY is missing in Edge Function environment.');
-  }
+  if (!supabaseUrl || !serviceKey) return null;
   return createClient(supabaseUrl, serviceKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+}
+
+function getServiceClient() {
+  const client = tryGetServiceClient();
+  if (!client) {
+    throw new Error('SUPABASE_SECRET_KEYS / SUPABASE_SERVICE_ROLE_KEY is missing in Edge Function environment.');
+  }
+  return client;
 }
 
 interface TmdbSearchResponse {
@@ -526,7 +491,10 @@ interface TmdbSearchResponse {
   >;
 }
 
-async function handleSearch(reqBody: SearchRequest) {
+async function handleSearch(
+  reqBody: SearchRequest,
+  budget?: TmdbBudgetContext
+) {
   const query = typeof reqBody.query === 'string' ? reqBody.query.trim().slice(0, 200) : '';
   if (!query) {
     return { results: [], tmdbConfigured: true };
@@ -539,12 +507,16 @@ async function handleSearch(reqBody: SearchRequest) {
     typeof reqBody.year === 'number' && Number.isInteger(reqBody.year) && reqBody.year >= 1870 && reqBody.year <= 2100
       ? reqBody.year
       : undefined;
-  const data = await tmdbFetch<TmdbSearchResponse>('/search/movie', {
-    query,
-    year: validYear,
-    include_adult: 'false',
-    language,
-  });
+  const data = await tmdbFetch<TmdbSearchResponse>(
+    '/search/movie',
+    {
+      query,
+      year: validYear,
+      include_adult: 'false',
+      language,
+    },
+    budget
+  );
 
   const results = (data.results ?? []).slice(0, 10).map((m) => ({
     tmdbId: m.id,
@@ -561,7 +533,8 @@ async function handleSearch(reqBody: SearchRequest) {
 async function searchBestTmdbMovie(
   title: string,
   year?: number | null,
-  maxAttempts = 4
+  maxAttempts = 4,
+  budget?: TmdbBudgetContext
 ): Promise<TmdbSearchCandidate | null> {
   const attempts = buildSearchAttempts(title, year, maxAttempts);
   if (attempts.length === 0) return null;
@@ -569,12 +542,16 @@ async function searchBestTmdbMovie(
   const allCandidates: TmdbSearchCandidate[] = [];
 
   for (const attempt of attempts) {
-    const data = await tmdbFetch<TmdbSearchResponse>('/search/movie', {
-      query: attempt.query,
-      year: attempt.year,
-      include_adult: 'false',
-      language: attempt.language,
-    });
+    const data = await tmdbFetch<TmdbSearchResponse>(
+      '/search/movie',
+      {
+        query: attempt.query,
+        year: attempt.year,
+        include_adult: 'false',
+        language: attempt.language,
+      },
+      budget
+    );
 
     if (Array.isArray(data.results) && data.results.length > 0) {
       allCandidates.push(...data.results);
@@ -624,12 +601,17 @@ function normalizeImdbId(raw?: string | null): string | null {
 
 async function fetchNormalizedTmdbPayload(
   tmdbId: number,
-  language = 'ru-RU'
+  language = 'ru-RU',
+  budget?: TmdbBudgetContext
 ): Promise<NormalizedTmdbPayload> {
-  const details = await tmdbFetch<TmdbMovieDetails>(`/movie/${tmdbId}`, {
-    append_to_response: 'credits',
-    language,
-  });
+  const details = await tmdbFetch<TmdbMovieDetails>(
+    `/movie/${tmdbId}`,
+    {
+      append_to_response: 'credits',
+      language,
+    },
+    budget
+  );
 
   const directors = normalizeDirectors(details.credits?.crew ?? []);
   const genres = normalizeGenres(details.genres ?? []);
@@ -661,7 +643,7 @@ async function enrichAndCacheByTmdbId(
   serviceClient: ReturnType<typeof getServiceClient>,
   tmdbId: number,
   language = 'ru-RU',
-  options?: { forceRefresh?: boolean }
+  options?: { forceRefresh?: boolean; userId?: string }
 ): Promise<MovieRow> {
   const { data: cached } = await serviceClient
     .from('movies')
@@ -676,7 +658,25 @@ async function enrichAndCacheByTmdbId(
     }
   }
 
-  const payload = await fetchNormalizedTmdbPayload(tmdbId, language);
+  if (options?.userId) {
+    const writeLimited = await consumeRateLimit(
+      serviceClient,
+      tmdbWriteTimestamps,
+      `tmdb_write:${options.userId}`,
+      TMDB_WRITE_DAILY_MAX,
+      TMDB_WRITE_DAILY_WINDOW_SECONDS
+    );
+    if (writeLimited) {
+      throw new QuotaExceededError(
+        'Превышен суточный лимит добавления новых фильмов из TMDB (максимум 500 в сутки).'
+      );
+    }
+  }
+
+  const payload = await fetchNormalizedTmdbPayload(tmdbId, language, {
+    serviceClient,
+    userId: options?.userId,
+  });
 
   const { data: upserted, error } = await serviceClient
     .from('movies')
@@ -700,6 +700,8 @@ async function getOrCreateFallbackMovie(
     throw new Error('Movie title is required');
   }
   const escapedTitle = escapeIlikePattern(cleanTitle);
+  const hasStarWildcard = hasPostgrestIlikeWildcard(cleanTitle);
+  const cleanTitleLower = cleanTitle.toLowerCase();
   const year =
     typeof item.year === 'number' && Number.isInteger(item.year) && item.year >= 1870 && item.year <= 2100
       ? item.year
@@ -713,9 +715,14 @@ async function getOrCreateFallbackMovie(
     .eq('created_by', userId)
     .ilike('title', escapedTitle);
 
-  const { data: candidates } = await (year ? query.eq('release_year', year) : query.is('release_year', null));
+  const { data: candidates } = await (year ? query.eq('release_year', year) : query.is('release_year', null)).limit(
+    hasStarWildcard ? 15 : 1
+  );
   if (candidates && candidates.length > 0) {
-    return candidates[0] as MovieRow;
+    const exact = hasStarWildcard
+      ? (candidates as MovieRow[]).find((row) => row.title.toLowerCase() === cleanTitleLower)
+      : (candidates[0] as MovieRow);
+    if (exact) return exact;
   }
 
   const runtime =
@@ -759,10 +766,14 @@ async function getOrCreateFallbackMovie(
     .ilike('title', escapedTitle);
   const { data: retryRows } = await (year
     ? retryQuery.eq('release_year', year)
-    : retryQuery.is('release_year', null));
+    : retryQuery.is('release_year', null)
+  ).limit(hasStarWildcard ? 15 : 1);
 
   if (retryRows && retryRows.length > 0) {
-    return retryRows[0] as MovieRow;
+    const exact = hasStarWildcard
+      ? (retryRows as MovieRow[]).find((row) => row.title.toLowerCase() === cleanTitleLower)
+      : (retryRows[0] as MovieRow);
+    if (exact) return exact;
   }
   throw new Error(`Failed to store fallback movie "${cleanTitle}": ${error?.message ?? 'unknown error'}`);
 }
@@ -773,6 +784,8 @@ async function findCachedTmdbMovieByTitle(
   year?: number | null
 ): Promise<MovieRow | null> {
   const escapedTitle = escapeIlikePattern(cleanTitle);
+  const hasStarWildcard = hasPostgrestIlikeWildcard(cleanTitle);
+  const cleanTitleLower = cleanTitle.toLowerCase();
   const validYear =
     typeof year === 'number' && Number.isInteger(year) && year >= 1870 && year <= 2100 ? year : null;
 
@@ -786,13 +799,16 @@ async function findCachedTmdbMovieByTitle(
   const { data: byTitle, error: byTitleErr } = await (validYear
     ? titleQuery.eq('release_year', validYear)
     : titleQuery
-  ).limit(1);
+  ).limit(hasStarWildcard ? 15 : 1);
 
   if (byTitleErr) {
     console.error('[tmdb-proxy] Cache lookup by title failed:', cleanTitle, byTitleErr.message);
   }
   if (byTitle && byTitle.length > 0) {
-    return byTitle[0] as MovieRow;
+    const match = hasStarWildcard
+      ? (byTitle as MovieRow[]).find((row) => row.title.toLowerCase() === cleanTitleLower)
+      : (byTitle[0] as MovieRow);
+    if (match) return match;
   }
 
   const origQuery = serviceClient
@@ -805,13 +821,16 @@ async function findCachedTmdbMovieByTitle(
   const { data: byOrig, error: byOrigErr } = await (validYear
     ? origQuery.eq('release_year', validYear)
     : origQuery
-  ).limit(1);
+  ).limit(hasStarWildcard ? 15 : 1);
 
   if (byOrigErr) {
     console.error('[tmdb-proxy] Cache lookup by original_title failed:', cleanTitle, byOrigErr.message);
   }
   if (byOrig && byOrig.length > 0) {
-    return byOrig[0] as MovieRow;
+    const match = hasStarWildcard
+      ? (byOrig as MovieRow[]).find((row) => (row.original_title ?? '').toLowerCase() === cleanTitleLower)
+      : (byOrig[0] as MovieRow);
+    if (match) return match;
   }
 
   return null;
@@ -851,8 +870,9 @@ async function resolveSingleBatchItem(
   if (validTmdbId !== null) {
     if (!state.fatalErrorCode) {
       try {
-        return await enrichAndCacheByTmdbId(serviceClient, validTmdbId, language);
+        return await enrichAndCacheByTmdbId(serviceClient, validTmdbId, language, { userId });
       } catch (err) {
+        if (err instanceof QuotaExceededError) throw err;
         recordBatchError(state, err, `enrich by tmdbId=${validTmdbId}`);
       }
     }
@@ -878,8 +898,12 @@ async function resolveSingleBatchItem(
     if (byImdb) {
       if (byImdb.tmdb_id && byImdb.original_title === null && !state.fatalErrorCode) {
         try {
-          return await enrichAndCacheByTmdbId(serviceClient, byImdb.tmdb_id, language, { forceRefresh: true });
+          return await enrichAndCacheByTmdbId(serviceClient, byImdb.tmdb_id, language, {
+            forceRefresh: true,
+            userId,
+          });
         } catch (err) {
+          if (err instanceof QuotaExceededError) throw err;
           recordBatchError(state, err, `refresh by imdb=${imdbId}`);
         }
       }
@@ -888,15 +912,20 @@ async function resolveSingleBatchItem(
 
     if (!state.fatalErrorCode) {
       try {
-        const found = await tmdbFetch<TmdbFindResponse>(`/find/${imdbId}`, {
-          external_source: 'imdb_id',
-          language,
-        });
+        const found = await tmdbFetch<TmdbFindResponse>(
+          `/find/${imdbId}`,
+          {
+            external_source: 'imdb_id',
+            language,
+          },
+          { serviceClient, userId }
+        );
         const firstId = found.movie_results?.[0]?.id;
         if (firstId) {
-          return await enrichAndCacheByTmdbId(serviceClient, firstId, language);
+          return await enrichAndCacheByTmdbId(serviceClient, firstId, language, { userId });
         }
       } catch (err) {
+        if (err instanceof QuotaExceededError) throw err;
         recordBatchError(state, err, `find by imdb=${imdbId}`);
       }
     }
@@ -910,8 +939,10 @@ async function resolveSingleBatchItem(
       try {
         return await enrichAndCacheByTmdbId(serviceClient, cachedByTitle.tmdb_id, language, {
           forceRefresh: true,
+          userId,
         });
       } catch (err) {
+        if (err instanceof QuotaExceededError) throw err;
         recordBatchError(state, err, `refresh cached "${cleanTitle}"`);
       }
     }
@@ -921,19 +952,18 @@ async function resolveSingleBatchItem(
   // Try multi-step TMDB search -> enrich
   if (!state.fatalErrorCode) {
     try {
-      const bestMatch = await searchBestTmdbMovie(cleanTitle, item.year);
+      const bestMatch = await searchBestTmdbMovie(cleanTitle, item.year, 4, { serviceClient, userId });
       if (bestMatch?.id) {
-        return await enrichAndCacheByTmdbId(serviceClient, bestMatch.id, language);
+        return await enrichAndCacheByTmdbId(serviceClient, bestMatch.id, language, { userId });
       }
     } catch (err) {
+      if (err instanceof QuotaExceededError) throw err;
       recordBatchError(state, err, `search/enrich "${cleanTitle}" (${item.year ?? '?'})`);
     }
   }
 
   return await getOrCreateFallbackMovie(serviceClient, item, userId);
 }
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function fetchUserMovieIds(
   serviceClient: ReturnType<typeof getServiceClient>,
@@ -1122,7 +1152,10 @@ async function handleReenrichUnmatched(
 
     try {
       if (movieRow.tmdb_id !== null) {
-        await enrichAndCacheByTmdbId(serviceClient, movieRow.tmdb_id, language, { forceRefresh: true });
+        await enrichAndCacheByTmdbId(serviceClient, movieRow.tmdb_id, language, {
+          forceRefresh: true,
+          userId,
+        });
         refreshedCount += 1;
         return;
       }
@@ -1131,7 +1164,10 @@ async function handleReenrichUnmatched(
         return;
       }
 
-      const bestMatch = await searchBestTmdbMovie(movieRow.title, movieRow.release_year);
+      const bestMatch = await searchBestTmdbMovie(movieRow.title, movieRow.release_year, 4, {
+        serviceClient,
+        userId,
+      });
       if (!bestMatch?.id) {
         unmatchedCount += 1;
         unmatchedTitles.push(formatMovieLabel(movieRow.title, movieRow.release_year));
@@ -1145,13 +1181,18 @@ async function handleReenrichUnmatched(
         .maybeSingle<MovieRow>();
 
       if (existingByTmdb && existingByTmdb.id !== movieRow.id) {
-        const payload = await fetchNormalizedTmdbPayload(bestMatch.id, language);
+        const payload = await fetchNormalizedTmdbPayload(bestMatch.id, language, {
+          serviceClient,
+          userId,
+        });
         await mergeFallbackIntoExistingTmdbMovie(serviceClient, movieRow, existingByTmdb, payload, userId);
         mergedCount += 1;
         return;
       }
 
-      const canonicalMovie = await enrichAndCacheByTmdbId(serviceClient, bestMatch.id, language);
+      const canonicalMovie = await enrichAndCacheByTmdbId(serviceClient, bestMatch.id, language, {
+        userId,
+      });
 
       const { error: repointErr } = await serviceClient
         .from('watch_logs')
@@ -1177,6 +1218,9 @@ async function handleReenrichUnmatched(
       matchedCount += 1;
       return;
     } catch (err) {
+      if (err instanceof QuotaExceededError) {
+        throw err;
+      }
       if (isFatalTmdbError(err)) {
         fatalErrorCode = err.code;
         fatalErrorMessage = err.message;
@@ -1232,7 +1276,8 @@ async function runWithConcurrency<T, R>(
 }
 
 Deno.serve(async (req: Request) => {
-  const cors = getCorsContext(req);
+  const allowedOrigins = resolveAllowedOrigins(Deno.env.get('ALLOWED_CORS_ORIGINS'));
+  const cors = getCorsContext(req.headers.get('Origin'), allowedOrigins);
   if (!cors.allowed) {
     logSecurityEvent('cors_rejected', { origin: req.headers.get('Origin') ?? 'unknown' });
     return new Response(JSON.stringify({ error: 'Origin not allowed' }), {
@@ -1251,8 +1296,18 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Method not allowed' }, 405, cors.headers);
   }
 
-  const clientIp = getClientIp(req);
-  if (checkSlidingRateLimit(ipRequestTimestamps, clientIp, IP_RATE_LIMIT_MAX_REQUESTS)) {
+  const rateClient = tryGetServiceClient();
+  const clientIp = getClientIp(req.headers);
+  if (
+    clientIp !== null &&
+    (await consumeRateLimit(
+      rateClient,
+      ipRequestTimestamps,
+      `ip:${clientIp}`,
+      IP_RATE_LIMIT_MAX_REQUESTS,
+      RATE_LIMIT_WINDOW_SECONDS
+    ))
+  ) {
     logSecurityEvent('rate_limited', { scope: 'ip', clientIp });
     return jsonResponse({ error: 'Too many requests. Please wait a minute and try again.' }, 429, cors.headers);
   }
@@ -1263,7 +1318,15 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Unauthorized: valid Supabase session required.' }, 401, cors.headers);
   }
 
-  if (checkSlidingRateLimit(userRequestTimestamps, caller.userId, RATE_LIMIT_MAX_REQUESTS)) {
+  if (
+    await consumeRateLimit(
+      rateClient,
+      userRequestTimestamps,
+      `user:${caller.userId}`,
+      RATE_LIMIT_MAX_REQUESTS,
+      RATE_LIMIT_WINDOW_SECONDS
+    )
+  ) {
     logSecurityEvent('rate_limited', { userId: caller.userId, scope: 'general' });
     return jsonResponse({ error: 'Too many requests. Please wait a minute and try again.' }, 429, cors.headers);
   }
@@ -1306,14 +1369,22 @@ Deno.serve(async (req: Request) => {
 
   try {
     if (body.action === 'search') {
-      const res = await handleSearch(body);
+      const res = await handleSearch(body, { serviceClient: rateClient, userId: caller.userId });
       return jsonResponse(res, 200, cors.headers);
     }
 
-    const serviceClient = getServiceClient();
+    const serviceClient = rateClient ?? getServiceClient();
 
     if (body.action === 'enrich') {
-      if (checkSlidingRateLimit(heavyRequestTimestamps, caller.userId, HEAVY_RATE_LIMIT_MAX_REQUESTS)) {
+      if (
+        await consumeRateLimit(
+          serviceClient,
+          heavyRequestTimestamps,
+          `heavy:${caller.userId}`,
+          HEAVY_RATE_LIMIT_MAX_REQUESTS,
+          RATE_LIMIT_WINDOW_SECONDS
+        )
+      ) {
         logSecurityEvent('rate_limited', { userId: caller.userId, scope: 'enrich' });
         return jsonResponse({ error: 'Too many enrich requests. Please wait a minute and try again.' }, 429, cors.headers);
       }
@@ -1321,13 +1392,23 @@ Deno.serve(async (req: Request) => {
       if (tmdbId === null) {
         return jsonResponse({ error: 'tmdbId must be a valid positive integer' }, 400, cors.headers);
       }
-      const movie = await enrichAndCacheByTmdbId(serviceClient, tmdbId, CACHE_LANGUAGE);
+      const movie = await enrichAndCacheByTmdbId(serviceClient, tmdbId, CACHE_LANGUAGE, {
+        userId: caller.userId,
+      });
       logSecurityEvent('cache_write', { userId: caller.userId, action: 'enrich', tmdbId });
       return jsonResponse({ movie }, 200, cors.headers);
     }
 
     if (body.action === 'resolve_batch') {
-      if (checkSlidingRateLimit(heavyRequestTimestamps, caller.userId, HEAVY_RATE_LIMIT_MAX_REQUESTS)) {
+      if (
+        await consumeRateLimit(
+          serviceClient,
+          heavyRequestTimestamps,
+          `heavy:${caller.userId}`,
+          HEAVY_RATE_LIMIT_MAX_REQUESTS,
+          RATE_LIMIT_WINDOW_SECONDS
+        )
+      ) {
         logSecurityEvent('rate_limited', { userId: caller.userId, scope: 'resolve_batch' });
         return jsonResponse({ error: 'Too many batch requests. Please wait a minute and try again.' }, 429, cors.headers);
       }
@@ -1443,7 +1524,15 @@ Deno.serve(async (req: Request) => {
     }
 
     if (body.action === 'reenrich_unmatched') {
-      if (checkSlidingRateLimit(heavyRequestTimestamps, caller.userId, HEAVY_RATE_LIMIT_MAX_REQUESTS)) {
+      if (
+        await consumeRateLimit(
+          serviceClient,
+          heavyRequestTimestamps,
+          `heavy:${caller.userId}`,
+          HEAVY_RATE_LIMIT_MAX_REQUESTS,
+          RATE_LIMIT_WINDOW_SECONDS
+        )
+      ) {
         logSecurityEvent('rate_limited', { userId: caller.userId, scope: 'reenrich_unmatched' });
         return jsonResponse({ error: 'Too many re-enrich requests. Please wait a minute and try again.' }, 429, cors.headers);
       }
