@@ -28,6 +28,8 @@ additional_redirect_urls = [
 jwt_expiry = 900
 enable_signup = true
 minimum_password_length = 8
+# Frontend enforces 8+ chars, digit-or-symbol, and no personal info (Supabase GoTrue presets lack digit-OR-symbol);
+# enable HaveIBeenPwned Leaked Password Protection in Supabase Dashboard for server-side breach checks.
 password_requirements = ""
 
 # To test Google Sign-In with local Supabase CLI, set SUPABASE_AUTH_EXTERNAL_GOOGLE_CLIENT_SECRET
