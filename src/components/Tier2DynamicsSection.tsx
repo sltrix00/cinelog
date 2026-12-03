@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -18,11 +17,10 @@ import {
   getMonthStartsForYear,
   MONTH_STARTS_NONLEAP,
   MONTHS_RU,
-  resolveMonthlyLegendYears,
-  toggleMonthlyComparisonYear,
 } from '../lib/analytics';
 import { getYearColor } from '../lib/demoData';
 import type { CumulativePoint365, IndexTrajectoryPoint, YearFilter } from '../types/cinelog';
+import { ChartYearSelector } from './ChartYearSelector';
 
 interface Tier2DynamicsSectionProps {
   cumulativeData: CumulativePoint365[];
@@ -33,8 +31,6 @@ interface Tier2DynamicsSectionProps {
 }
 
 const DEFAULT_COMPARISON_YEARS = [2024, 2025, 2026];
-const MAX_ACTIVE_CUMULATIVE_YEARS = 4;
-const MAX_VISIBLE_LEGEND_YEARS = 5;
 
 interface CustomTooltipPayloadItem {
   dataKey?: string;
@@ -149,60 +145,15 @@ export function Tier2DynamicsSection({
   );
 
   const [activeYears, setActiveYears] = useState<number[]>(defaultActiveYears);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const pickerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setActiveYears(defaultActiveYears);
-    setPickerOpen(false);
   }, [defaultActiveYears]);
-
-  useEffect(() => {
-    if (!pickerOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) {
-        setPickerOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setPickerOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [pickerOpen]);
 
   const sortedActiveYears = useMemo(
     () => Array.from(new Set(activeYears)).sort((a, b) => a - b),
     [activeYears]
   );
-
-  const poolYears = useMemo(
-    () =>
-      journalYears && journalYears.length > 0
-        ? Array.from(new Set(journalYears)).sort((a, b) => a - b)
-        : defaultActiveYears,
-    [journalYears, defaultActiveYears]
-  );
-
-  const { visibleYears, overflowYears } = useMemo(
-    () => resolveMonthlyLegendYears(poolYears, sortedActiveYears, MAX_VISIBLE_LEGEND_YEARS),
-    [poolYears, sortedActiveYears]
-  );
-
-  const handleToggleYear = (yr: number) => {
-    setActiveYears((prev) => toggleMonthlyComparisonYear(prev, yr, MAX_ACTIVE_CUMULATIVE_YEARS));
-  };
-
-  const handleAddOverflowYear = (yr: number) => {
-    setActiveYears((prev) => toggleMonthlyComparisonYear(prev, yr, MAX_ACTIVE_CUMULATIVE_YEARS));
-    setPickerOpen(false);
-  };
 
   const isAllYears = selectedYear === 'all';
   const trajectoryColor = isAllYears ? 'var(--palette-secondary)' : getYearColor(selectedYear);
@@ -261,86 +212,13 @@ export function Tier2DynamicsSection({
         </div>
 
         {/* Centered Custom Legend with proper touch targets */}
-        <div className="flex flex-wrap items-center justify-center gap-2.5 mb-5">
-          {visibleYears.map((yr) => {
-            const isActive = sortedActiveYears.includes(yr);
-            const isOnlyActive = isActive && sortedActiveYears.length === 1;
-            const color = getYearColor(yr);
-            return (
-              <button
-                key={yr}
-                type="button"
-                aria-pressed={isActive}
-                onClick={() => handleToggleYear(yr)}
-                title={
-                  isOnlyActive
-                    ? 'На графике должен остаться хотя бы один год'
-                    : isActive
-                      ? `Убрать ${yr} из графика`
-                      : `Добавить ${yr} в график`
-                }
-                className={`inline-flex items-center gap-2 min-h-9 px-3 py-1.5 rounded-xl border text-xs tabular-nums transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#45d1c6] ${
-                  isActive
-                    ? 'bg-canvas/70 border-lineStrong text-slate-100 hover:border-slate-500'
-                    : 'bg-canvas/30 border-line/70 text-slate-400 opacity-50 hover:opacity-90 hover:text-slate-200 hover:border-lineStrong'
-                }`}
-              >
-                <span
-                  className="w-7 h-3 rounded-[2px] border-2 bg-transparent inline-block"
-                  style={{ borderColor: color }}
-                  aria-hidden="true"
-                />
-                <span>{yr}</span>
-              </button>
-            );
-          })}
-
-          {overflowYears.length > 0 && (
-            <div ref={pickerRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setPickerOpen((prev) => !prev)}
-                aria-label="Выбрать более ранний год"
-                aria-expanded={pickerOpen}
-                aria-haspopup="listbox"
-                title="Добавить год из архива"
-                className={`inline-flex items-center justify-center w-9 h-9 rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#45d1c6] ${
-                  pickerOpen
-                    ? 'bg-cardElevated border-lineStrong text-white'
-                    : 'bg-canvas/60 border-line text-slate-300 hover:text-white hover:border-lineStrong'
-                }`}
-              >
-                <Plus className="w-4 h-4" aria-hidden="true" />
-              </button>
-
-              {pickerOpen && (
-                <div
-                  role="listbox"
-                  aria-label="Доступные годы"
-                  className="absolute right-0 top-full mt-2 z-30 min-w-[128px] max-h-56 overflow-y-auto rounded-xl bg-cardElevated border border-lineStrong shadow-xl p-1.5 space-y-0.5"
-                >
-                  {overflowYears.map((yr) => (
-                    <button
-                      key={yr}
-                      type="button"
-                      role="option"
-                      aria-selected={false}
-                      onClick={() => handleAddOverflowYear(yr)}
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs tabular-nums text-slate-200 hover:bg-canvas/80 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#45d1c6]"
-                    >
-                      <span
-                        className="w-5 h-2.5 rounded-[2px] border-2 bg-transparent shrink-0"
-                        style={{ borderColor: getYearColor(yr) }}
-                        aria-hidden="true"
-                      />
-                      <span>{yr}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <ChartYearSelector
+          activeYears={sortedActiveYears}
+          onChangeActiveYears={setActiveYears}
+          journalYears={journalYears}
+          variant="centered"
+          className="mb-5"
+        />
 
         {/* 365-Day Cumulative Line Chart */}
         <div className="h-80 sm:h-96 w-full min-w-0">
