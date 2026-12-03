@@ -42,14 +42,16 @@ jobs:
       - name: Audit dependencies
         run: npm audit --audit-level=high
 
-      - name: Warn if Supabase repository variables are missing
+      - name: Validate Supabase repository variables
         if: vars.VITE_SUPABASE_URL == '' || vars.VITE_SUPABASE_PUBLISHABLE_KEY == ''
-        run: echo "::warning::Configure VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in GitHub Actions repository variables so hardcoded fallbacks in deploy.yml can be removed."
+        run: |
+          echo "::error::Missing VITE_SUPABASE_URL or VITE_SUPABASE_PUBLISHABLE_KEY in GitHub Actions repository variables."
+          exit 1
 
       - name: Build production bundle
         env:
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || (github.repository == 'sltrix00/Cinelog' && 'https://yokxjjvjnsalgvqbykjt.supabase.co' || '') }}
-          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY || (github.repository == 'sltrix00/Cinelog' && 'sb_publishable_RE3FIp37vbyRrYjN2L5TOA_HwXmqpsw' || '') }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
         run: npm run build
 
       - name: Add SPA 404 fallback
