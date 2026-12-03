@@ -533,12 +533,20 @@ export async function deleteWatchLogsByIds(logIds: string[]): Promise<number> {
 
   const client = requireClient();
   const chunkSize = 100;
+  const deletedIds: string[] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const { error } = await client.from('watch_logs').delete().in('id', chunk);
     if (error) {
-      throw new Error(`Не удалось удалить выбранные записи: ${error.message}`);
+      const err = new Error(`Не удалось удалить выбранные записи: ${error.message}`) as Error & {
+        deletedIds?: string[];
+      };
+      if (deletedIds.length > 0) {
+        err.deletedIds = deletedIds;
+      }
+      throw err;
     }
+    deletedIds.push(...chunk);
   }
   return uniqueIds.length;
 }

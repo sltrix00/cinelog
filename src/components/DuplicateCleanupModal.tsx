@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, CopyCheck, Loader2, X } from 'lucide-react';
 import {
   buildImportCommitPlan,
@@ -78,8 +78,15 @@ export function DuplicateCleanupModal({
     return map;
   }, [entries]);
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setDecisions(createDefaultDecisions(reconcileResult));
     setErrorMsg(null);
     setDoneResult(null);

@@ -15,10 +15,14 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { timeStringToBucket } from '../lib/analytics';
-import { bucketToDefaultTime, DEMO_MOVIE_CATALOG, SIM_DATE_ISO } from '../lib/demoData';
+import { formatLocalIsoDate, timeStringToBucket } from '../lib/analytics';
+import { bucketToDefaultTime, DEMO_MOVIE_CATALOG, SIM_DATE_ISO, SIM_YEAR } from '../lib/demoData';
 import { formatRatingValue, type RatingFormat } from '../lib/settings';
-import { enrichMovieViaProxy, isSupabaseConfigured, searchTmdbViaProxy } from '../lib/supabase';
+import {
+  enrichMovieViaProxy,
+  isSupabaseConfigured,
+  searchTmdbViaProxyWithError,
+} from '../lib/supabase';
 import type {
   ApplyImportPlanResult,
   ImportCommitPlan,
@@ -86,9 +90,11 @@ export function AddWatchModal({
   const [tmdbId, setTmdbId] = useState<number | null>(null);
   const [rating, setRating] = useState<string>('4');
   const [runtime, setRuntime] = useState<string>('124');
-  const [releaseYear, setReleaseYear] = useState<string>('2026');
+  const [releaseYear, setReleaseYear] = useState<string>(
+    String(isDemoMode ? SIM_YEAR : new Date().getFullYear())
+  );
   const [watchedDate, setWatchedDate] = useState<string>(
-    isDemoMode ? SIM_DATE_ISO : new Date().toISOString().slice(0, 10)
+    isDemoMode ? SIM_DATE_ISO : formatLocalIsoDate()
   );
   const [timeOfDayBucket, setTimeOfDayBucket] = useState<BucketOption>('2');
   const [exactTime, setExactTime] = useState<string>('');
@@ -101,10 +107,12 @@ export function AddWatchModal({
   const [suggestions, setSuggestions] = useState<TmdbSearchResult[]>([]);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(-1);
   const [searching, setSearching] = useState(false);
+  const [searchWarning, setSearchWarning] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const searchSeqRef = useRef(0);
   const [wizardBusy, setWizardBusy] = useState(false);
 
   const busy = submitting || wizardBusy;
@@ -166,8 +174,8 @@ export function AddWatchModal({
     setTmdbId(null);
     setRating('4');
     setRuntime('124');
-    setReleaseYear(String(isDemoMode ? 2026 : new Date().getFullYear()));
-    setWatchedDate(isDemoMode ? SIM_DATE_ISO : new Date().toISOString().slice(0, 10));
+    setReleaseYear(String(isDemoMode ? SIM_YEAR : new Date().getFullYear()));
+    setWatchedDate(isDemoMode ? SIM_DATE_ISO : formatLocalIsoDate());
     setTimeOfDayBucket('2');
     setExactTime('');
     setIsRewatch(false);
@@ -175,18 +183,28 @@ export function AddWatchModal({
     setCountries([]);
     setGenres([]);
     setAllowSearch(true);
+    setSearchWarning(null);
   }, [open, isDemoMode, initialEntry, initialTab]);
 
   useEffect(() => {
-    if (!open || !allowSearch || activeTab !== 'manual') return;
+    if (!open || !allowSearch || activeTab !== 'manual') {
+      searchSeqRef.current += 1;
+      setSearching(false);
+      return;
+    }
     const q = title.trim();
     if (q.length < 2 || tmdbId !== null) {
+      searchSeqRef.current += 1;
       setSuggestions([]);
       setActiveSuggestionIdx(-1);
+      setSearching(false);
+      setSearchWarning(null);
       return;
     }
 
+    const requestSeq = ++searchSeqRef.current;
     const timer = window.setTimeout(async () => {
+      if (searchSeqRef.current !== requestSeq) return;
       const localMatches: TmdbSearchResult[] = DEMO_MOVIE_CATALOG.filter((m) =>
         m.title.toLowerCase().includes(q.toLowerCase())
       )
@@ -202,24 +220,36 @@ export function AddWatchModal({
 
       if (!isDemoMode && isSupabaseConfigured) {
         setSearching(true);
+        setSearchWarning(null);
         try {
-          const remote = await searchTmdbViaProxy(q);
-          const next = remote.length > 0 ? remote.slice(0, 6) : localMatches;
+          const { results, error } = await searchTmdbViaProxyWithError(q);
+          if (searchSeqRef.current !== requestSeq) return;
+          if (error) {
+            setSearchWarning(error);
+          }
+          const next = results.length > 0 ? results.slice(0, 6) : localMatches;
           setSuggestions(next);
           setActiveSuggestionIdx(-1);
-        } catch {
+        } catch (err) {
+          if (searchSeqRef.current !== requestSeq) return;
+          setSearchWarning(err instanceof Error ? err.message : 'Поиск TMDB временно недоступен.');
           setSuggestions(localMatches);
           setActiveSuggestionIdx(-1);
         } finally {
-          setSearching(false);
+          if (searchSeqRef.current === requestSeq) {
+            setSearching(false);
+          }
         }
       } else {
+        setSearchWarning(null);
         setSuggestions(localMatches);
         setActiveSuggestionIdx(-1);
       }
     }, 280);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [title, open, isDemoMode, tmdbId, allowSearch, activeTab]);
 
   if (!open) return null;
@@ -296,7 +326,8 @@ export function AddWatchModal({
   const buildManualPayload = (cleanTitle: string): AddWatchPayload => {
     const parsedRating = rating === '' ? null : Number.parseFloat(rating);
     const parsedRuntime = Number.parseInt(runtime, 10) || 120;
-    const parsedYear = Number.parseInt(releaseYear, 10) || 2026;
+    const parsedYear =
+      Number.parseInt(releaseYear, 10) || (isDemoMode ? SIM_YEAR : new Date().getFullYear());
     const watchedTime = exactTime
       ? `${exactTime}:00`
       : timeOfDayBucket === 'none'
@@ -487,6 +518,13 @@ export function AddWatchModal({
                     )}
                   </div>
 
+                  {searchWarning && (
+                    <p className="mt-1.5 text-[11px] text-[#d6b85a] flex items-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>{searchWarning} Показаны локальные совпадения.</span>
+                    </p>
+                  )}
+
                   {suggestions.length > 0 && (
                     <div
                       id="tmdb-suggestions-listbox"
@@ -583,7 +621,7 @@ export function AddWatchModal({
                       id="fReleaseYear"
                       type="number"
                       min={1870}
-                      max={2030}
+                      max={2100}
                       value={releaseYear}
                       onChange={(e) => setReleaseYear(e.target.value)}
                       required
