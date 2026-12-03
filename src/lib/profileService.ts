@@ -1,4 +1,5 @@
 import { validateNicknameInput } from './headerHelpers';
+import { sanitizeUserSettings, type UserSettings } from './settings';
 import { supabase } from './supabase';
 
 export async function updateUserNickname(rawNickname: string): Promise<string | null> {
@@ -40,4 +41,23 @@ export async function updateUserNickname(rawNickname: string): Promise<string | 
   }
 
   return data.username?.trim() || null;
+}
+
+export async function updateUserPreferences(settings: UserSettings): Promise<void> {
+  if (!supabase) return;
+
+  const { data: userData, error: userError } = await supabase.auth.getUser();
+  if (userError || !userData.user?.id) {
+    return;
+  }
+
+  const sanitized = sanitizeUserSettings(settings);
+  const { error } = await supabase
+    .from('profiles')
+    .update({ preferences: sanitized })
+    .eq('id', userData.user.id);
+
+  if (error) {
+    throw new Error(`Не удалось сохранить настройки профиля: ${error.message}`);
+  }
 }

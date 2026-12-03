@@ -609,7 +609,7 @@ export async function resolveMoviesBatchViaProxy(
   return data;
 }
 
-const APPLY_PLAN_CHUNK_LIMIT = 400;
+const APPLY_PLAN_CHUNK_LIMIT = 500;
 
 export async function applyImportPlanToSupabase(
   plan: ImportCommitPlan,

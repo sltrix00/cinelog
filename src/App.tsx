@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, RotateCcw } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2, RotateCcw } from 'lucide-react';
 import { AddWatchModal, type AddWatchPayload } from './components/AddWatchModal';
 import { AuthModal } from './components/AuthModal';
 import { DuplicateCleanupModal } from './components/DuplicateCleanupModal';
@@ -28,6 +28,7 @@ import {
   DEFAULT_REFERENCE_DATE,
   extractAvailableYears,
   extractJournalYears,
+  getDaysInYear,
   getReferenceDateForToday,
   resolveComparisonYears,
 } from './lib/analytics';
@@ -41,10 +42,11 @@ import { applyImportPlanLocally } from './lib/importReconciler';
 import { DEMO_ENTRIES, SIM_DAY_OF_YEAR, SIM_YEAR } from './lib/demoData';
 import { exportWatchEntriesAsCsv, exportWatchEntriesAsJson } from './lib/exportData';
 import { formatDashboardSubtitle, resolveProfileNickname } from './lib/headerHelpers';
-import { updateUserNickname } from './lib/profileService';
+import { updateUserNickname, updateUserPreferences } from './lib/profileService';
 import {
   applyThemeToDocument,
   loadUserSettings,
+  sanitizeUserSettings,
   saveUserSettings,
   type UserSettings,
 } from './lib/settings';
@@ -88,12 +90,13 @@ function DashboardSkeleton() {
 }
 
 export function App() {
-  const [selectedYear, setSelectedYear] = useState<YearFilter>(() => new Date().getFullYear());
+  const [selectedYear, setSelectedYear] = useState<YearFilter>(SIM_YEAR);
   const [entries, setEntries] = useState<WatchEntry[]>(DEMO_ENTRIES);
   const [isDemoMode, setIsDemoMode] = useState(true);
   const [demoWasModified, setDemoWasModified] = useState(false);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [userNickname, setUserNickname] = useState<string | null>(null);
+  const [userTimezone, setUserTimezone] = useState<string | null>(null);
   const [authChecked, setAuthChecked] = useState(!isSupabaseConfigured);
   const [showDemoDashboard, setShowDemoDashboard] = useState(false);
   const [loadingCloud, setLoadingCloud] = useState(false);
@@ -124,6 +127,8 @@ export function App() {
   const passwordRecoveryTriggeredRef = useRef(false);
   const activeUserIdRef = useRef<string | null>(null);
   const hasLoadedCloudRef = useRef(false);
+  const userChangedYearRef = useRef(false);
+  const userTimezoneRef = useRef<string | null>(null);
   const [reenriching, setReenriching] = useState(false);
   const [reenrichProgress, setReenrichProgress] = useState<{ done: number; total: number } | null>(null);
   const [reenrichReport, setReenrichReport] = useState<ReenrichSummary | null>(null);
@@ -157,6 +162,24 @@ export function App() {
       try {
         const profile = await fetchUserProfile(user.id);
         if (activeUserIdRef.current !== user.id) return;
+
+        const tz =
+          typeof profile?.timezone === 'string' && profile.timezone.trim()
+            ? profile.timezone.trim()
+            : null;
+        userTimezoneRef.current = tz;
+        setUserTimezone(tz);
+
+        if (
+          profile?.preferences &&
+          typeof profile.preferences === 'object' &&
+          !Array.isArray(profile.preferences) &&
+          Object.keys(profile.preferences).length > 0
+        ) {
+          const syncedSettings = sanitizeUserSettings(profile.preferences);
+          setUserSettings(syncedSettings);
+          saveUserSettings(syncedSettings);
+        }
 
         const existingNickname = resolveProfileNickname(profile, user.user_metadata);
         if (existingNickname) {
@@ -204,6 +227,18 @@ export function App() {
         setEntries(cloudRows);
         setIsDemoMode(false);
         hasLoadedCloudRef.current = true;
+        if (!userChangedYearRef.current) {
+          const refYr = getReferenceDateForToday(userTimezoneRef.current).year;
+          const rowYears = cloudRows
+            .map((r) => Number.parseInt(r.watched_date.slice(0, 4), 10))
+            .filter((y) => Number.isInteger(y) && y >= 1888 && y <= 2100);
+          const defaultCloudYear = rowYears.includes(refYr)
+            ? refYr
+            : rowYears.length > 0
+              ? Math.max(...rowYears)
+              : refYr;
+          setSelectedYear(defaultCloudYear);
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Ошибка загрузки данных из Supabase.', 'error');
       } finally {
@@ -270,12 +305,16 @@ export function App() {
 
       activeUserIdRef.current = null;
       hasLoadedCloudRef.current = false;
+      userChangedYearRef.current = false;
+      userTimezoneRef.current = null;
       setLoadingCloud(false);
       setUserNickname(null);
+      setUserTimezone(null);
       setIsPasswordRecovery(false);
       setIsDemoMode(true);
       setShowDemoDashboard(false);
       setEntries(DEMO_ENTRIES);
+      setSelectedYear(SIM_YEAR);
       setDemoWasModified(false);
       setReenrichReport(null);
       setReenrichProgress(null);
@@ -373,8 +412,8 @@ export function App() {
   );
 
   const refDate = useMemo(
-    () => (isDemoMode ? DEFAULT_REFERENCE_DATE : getReferenceDateForToday()),
-    [isDemoMode]
+    () => (isDemoMode ? DEFAULT_REFERENCE_DATE : getReferenceDateForToday(userTimezone)),
+    [isDemoMode, userTimezone]
   );
 
   // Pure analytics calculations (Tier 1 -> Tier 4)
@@ -626,6 +665,18 @@ export function App() {
         setEntries((prev) => prev.filter((e) => !idSet.has(e.id)));
         showToast(`Удалено записей: ${deletedCount}.`);
       } catch (err) {
+        const partialIds =
+          err &&
+          typeof err === 'object' &&
+          'deletedIds' in err &&
+          Array.isArray(err.deletedIds)
+            ? (err.deletedIds as string[])
+            : [];
+        if (partialIds.length > 0) {
+          const partialSet = new Set(partialIds);
+          setEntries((prev) => prev.filter((e) => !partialSet.has(e.id)));
+          void loadCloudEntries();
+        }
         const msg = err instanceof Error ? err.message : 'Ошибка удаления выбранных записей.';
         showToast(msg, 'error');
         throw err;
@@ -686,11 +737,17 @@ export function App() {
     }
   };
 
-  const handleUpdateSettings = useCallback((next: UserSettings) => {
-    setUserSettings(next);
-    saveUserSettings(next);
-    applyThemeToDocument(next.theme, next.accent);
-  }, []);
+  const handleUpdateSettings = useCallback(
+    (next: UserSettings) => {
+      setUserSettings(next);
+      saveUserSettings(next);
+      applyThemeToDocument(next.theme, next.accent);
+      if (!isDemoMode && isSupabaseConfigured && userEmail) {
+        void updateUserPreferences(next).catch(() => undefined);
+      }
+    },
+    [isDemoMode, userEmail]
+  );
 
   const handleSignOut = useCallback(async () => {
     try {
@@ -716,12 +773,12 @@ export function App() {
 
   const statusBadgeText =
     isDemoMode && selectedYear === SIM_YEAR
-      ? `20 ноя ${SIM_YEAR} · День ${SIM_DAY_OF_YEAR} / 365`
+      ? `20 ноя ${SIM_YEAR} · День ${SIM_DAY_OF_YEAR} / ${getDaysInYear(SIM_YEAR)}`
       : selectedYear === 'all'
         ? `Архив ${archiveSpan} · ${entries.length} записей`
         : selectedYear === refDate.year
-          ? `День ${refDate.dayOfYear} / 365`
-          : `Архив ${selectedYear} года · 365 / 365 дней`;
+          ? `День ${refDate.dayOfYear} / ${getDaysInYear(refDate.year)}`
+          : `Архив ${selectedYear} года · ${getDaysInYear(selectedYear)} / ${getDaysInYear(selectedYear)} дней`;
 
   const openAuthModal = useCallback((mode: 'login' | 'register' = 'login') => {
     setAuthModalInitialMode(mode);
@@ -746,7 +803,13 @@ export function App() {
   return (
     <div className="min-h-screen text-slate-100">
       {!authChecked ? (
-        <div className="min-h-screen" />
+        <div
+          role="status"
+          aria-label="Загрузка"
+          className="min-h-screen flex items-center justify-center"
+        >
+          <Loader2 className="w-7 h-7 text-[#45d1c6] animate-spin" aria-hidden="true" />
+        </div>
       ) : showLanding ? (
         <LandingPage
           onOpenRegister={() => openAuthModal('register')}
@@ -759,7 +822,10 @@ export function App() {
           <Header
             selectedYear={selectedYear}
             availableYears={availableYears}
-            onSelectYear={setSelectedYear}
+            onSelectYear={(yr) => {
+              userChangedYearRef.current = true;
+              setSelectedYear(yr);
+            }}
             onOpenAddModal={() => {
               setEditingEntry(null);
               setAddModalInitialTab('manual');
