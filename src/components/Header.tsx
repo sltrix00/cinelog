@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Check,
   ChevronDown,
@@ -56,8 +56,8 @@ export function Header({
   const profileMenuRef = useRef<HTMLDivElement>(null);
   const profileTriggerRef = useRef<HTMLButtonElement>(null);
 
-  const sortedYearsDesc = sortYearsDesc(availableYears);
-  const options: YearFilter[] = ['all', ...sortedYearsDesc];
+  const sortedYearsDesc = useMemo(() => sortYearsDesc(availableYears), [availableYears]);
+  const options = useMemo<YearFilter[]>(() => ['all', ...sortedYearsDesc], [sortedYearsDesc]);
 
   useEffect(() => {
     if (!yearMenuOpen) return;
@@ -88,7 +88,7 @@ export function Header({
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleKey);
     };
-  }, [yearMenuOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [yearMenuOpen, options, selectedYear]);
 
   useEffect(() => {
     if (!profileMenuOpen) return;

@@ -10,7 +10,7 @@ import { applyThemeToDocument, loadUserSettings } from './lib/settings';
 const initialSettings = loadUserSettings();
 applyThemeToDocument(initialSettings.theme, initialSettings.accent);
 
-let isFramed = false;
+let isFramed: boolean;
 try {
   isFramed = window.self !== window.top;
 } catch {

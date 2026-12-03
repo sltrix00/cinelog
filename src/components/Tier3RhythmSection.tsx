@@ -68,11 +68,14 @@ export function Tier3RhythmSection({
 
   const scopeLabel = selectedYear === 'all' ? 'за всё время' : `за ${selectedYear} год`;
 
-  const defaultActiveYears = useMemo(
-    () => Array.from(new Set(comparisonYears)).sort((a, b) => a - b),
+  const defaultActiveKey = useMemo(
+    () => Array.from(new Set(comparisonYears)).sort((a, b) => a - b).join(','),
     [comparisonYears]
   );
-  const defaultActiveKey = defaultActiveYears.join(',');
+  const defaultActiveYears = useMemo(
+    () => (defaultActiveKey ? defaultActiveKey.split(',').map(Number) : []),
+    [defaultActiveKey]
+  );
 
   const [activeYears, setActiveYears] = useState<number[]>(defaultActiveYears);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -81,7 +84,7 @@ export function Tier3RhythmSection({
   useEffect(() => {
     setActiveYears(defaultActiveYears);
     setPickerOpen(false);
-  }, [defaultActiveKey]);
+  }, [defaultActiveYears]);
 
   useEffect(() => {
     if (!pickerOpen) return;

@@ -247,7 +247,7 @@ export function parseAuthCallbackError(
 
   const sanitized = rawError
     .replace(/https?:\/\/\S+|www\.\S+/gi, '[link]')
-    .replace(/[\u0000-\u001F\u007F<>]/g, ' ')
+    .replace(/[\p{Cc}<>]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 160);

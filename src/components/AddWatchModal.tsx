@@ -175,7 +175,7 @@ export function AddWatchModal({
     setCountries([]);
     setGenres([]);
     setAllowSearch(true);
-  }, [open, isDemoMode, initialEntry]);
+  }, [open, isDemoMode, initialEntry, initialTab]);
 
   useEffect(() => {
     if (!open || !allowSearch || activeTab !== 'manual') return;
