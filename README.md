@@ -1,52 +1,52 @@
-# Cinelog — Personal Film Analytics SaaS
+# Cinelog — Personal Film Analytics
 
-**Cinelog** is a cloud-based personal film analytics dashboard built around viewing velocity, habits, and deep statistical telemetry — powered by **Vite + React 19 + TypeScript + Tailwind CSS v4 + Recharts** on the frontend and **Supabase (PostgreSQL, Auth, RLS, Deno Edge Functions)** on the backend.
+**Cinelog** is a personal film analytics dashboard built around viewing velocity, habits, and archive telemetry — powered by **Vite + React 19 + TypeScript + Tailwind CSS v4 + Recharts** on the frontend and **Supabase (PostgreSQL, Auth, RLS, Deno Edge Functions)** on the backend.
 
 ---
 
-## Project Folder Structure
+## Project Structure
 
 ```text
 Cinelog/
 ├── index.html
+├── LICENSE                                  # MIT License
+├── eslint.config.js / .prettierrc           # ESLint (flat config) & Prettier config
 ├── package.json
 ├── tsconfig.json / tsconfig.app.json / tsconfig.node.json
-├── vite.config.ts
+├── vite.config.ts                           # Base path, CSP plugins, vendor chunk splitting
 ├── .env.example
+├── .github/workflows/
+│   ├── ci.yml                               # PR checks: lint, typecheck, test, build
+│   └── deploy.yml                           # GitHub Pages build & deployment on push to main
 ├── public/
-│   └── favicon.svg
+│   ├── favicon.svg
+│   ├── apple-touch-icon.png
+│   ├── icon-192.png / icon-512.png
+│   ├── og-image.svg / og-image.png
+│   ├── manifest.webmanifest
+│   ├── robots.txt
+│   └── sitemap.xml
 ├── supabase/
 │   ├── config.toml
 │   ├── functions/
 │   │   ├── .env.example
 │   │   └── tmdb-proxy/
-│   │       └── index.ts         # Secure TMDB search, metadata enrichment & shared cache
-│   └── migrations/
-│       └── 20261120110000_init_cinelog.sql  # profiles, movies, watch_logs, watch_entries + RLS
-├── src/
-│   ├── main.tsx
-│   ├── App.tsx
-│   ├── index.css                # Tailwind v4 theme tokens (#0b0e17, #111524, Inter, JetBrains Mono)
-│   ├── types/
-│   │   └── cinelog.ts
-│   ├── lib/
-│   │   ├── analytics.ts         # Pure analytics engine (Viewing Index, 365-day cumulative, heatmap, eras)
-│   │   ├── analytics.test.ts    # Unit tests verifying exact KPIs, Viewing Index, and empty states
-│   │   ├── csvImport.ts         # RFC 4180 CSV (Letterboxd/IMDb), Russian .txt diary & JSON parser
-│   │   ├── csvImport.test.ts    # Unit tests for CSV/TXT parsing, 10-pt scaling, duplicate/rewatch detection
-│   │   ├── demoData.ts          # Deterministic multi-year sample archive (2024: 84, 2025: 108, 2026: 122)
-│   │   └── supabase.ts          # Supabase Auth, watch_entries queries, Edge Function calls & batch upserts
-│   └── components/
-│       ├── Header.tsx
-│       ├── Tier1KpiSection.tsx
-│       ├── Tier2DynamicsSection.tsx
-│       ├── Tier3RhythmSection.tsx
-│       ├── Tier4DeepAnalyticsSection.tsx
-│       ├── JournalSection.tsx
-│       ├── AddWatchModal.tsx
-│       ├── CsvImportModal.tsx
-│       └── AuthModal.tsx
-└── legacy/                      # Previous vanilla HTML/JS prototype archived for reference
+│   │       ├── deno.json
+│   │       ├── index.ts                     # Authenticated TMDB search/enrich/resolve_batch proxy
+│   │       ├── matching.ts                  # Pure TMDB candidate scoring & ranking helpers
+│   │       └── security.ts                  # Strict CORS, IP/JWT helpers & ILIKE escaping
+│   └── migrations/                          # PostgreSQL schema, RLS, RPCs & proxy quota migrations
+│       ├── 20261120110000_init_cinelog.sql
+│       ├── ...
+│       ├── 20261130183000_multisource_import_reconciliation.sql
+│       └── 20261203160000_hardening_and_proxy_quotas.sql
+└── src/
+    ├── main.tsx
+    ├── App.tsx                              # Lazy-loaded sections, modals & on-demand Supabase loading
+    ├── index.css                            # Tailwind v4 tokens & multi-theme CSS variables
+    ├── types/cinelog.ts
+    ├── lib/                                 # Analytics, importers, reconciler, export, auth & Supabase helpers
+    └── components/                          # UI sections, ChartYearSelector, Journal, ImportWizard & modals
 ```
 
 ---
@@ -54,44 +54,44 @@ Cinelog/
 ## Key Capabilities & Dashboard Tiers
 
 * **Tier 1 — Top KPI Row & Viewing Index:**
-  * Unique films vs. total watches (`298` unique / `314` total in Demo Mode).
-  * Selected year, current month, and rolling 7-day watch counts paired with compact rewatch badges (`↺ X пересмотров`) and hover tooltips.
-  * Highlighted **Viewing Index** card (Yearly Index + full-year forecast, Monthly Index + pace badge) — intentionally omitting weekly index to avoid short-term noise.
+  * Unique films vs. total watches (`298` unique / `314` total in Demo Mode for `2026-11-20`).
+  * Selected year, current month (localized to user timezone), and rolling 7-day watch counts (including across year boundaries) with rewatch badges.
+  * **Viewing Index** card (`yearIndex`, leap-year-aware full-year projection, and monthly pace indicator).
 * **Tier 2 — Primary Dynamics:**
-  * `CUMULATIVE FILMS — ALL YEARS COMPARED (DAY OF YEAR)` across 365 days with clickable outlined legend buttons, horizontal plateau after the active day (`Day 324` in Demo Mode), and YoY delta tooltip.
-  * `Viewing Index Trajectory` area/line chart with a dashed `1.0` reference line.
+  * 365-day cumulative comparison chart across years with interactive legend chips (`ChartYearSelector`), overflow archive picker, and YoY delta tooltip.
+  * Continuous **Viewing Index Trajectory** across single years or all-time archive spans.
 * **Tier 3 — Habits & Rhythm:**
-  * `FILMS WATCHED PER MONTH — BY YEAR` grouped bar chart.
-  * `DAY OF WEEK` distribution with peak highlight.
-  * `TIME OF THE DAY` (`Утро / День / Вечер / Ночь`) with honest empty state when imported logs have `watched_time IS NULL`.
-* **Tier 4 — Deep Analytics:**
-  * GitHub-style 365-day activity heatmap with active day count, max streak, and movie-title hover tooltips.
-  * Rating distribution histogram (`1.0★–5.0★`) & monthly average rating trend.
-  * Release-year eras breakdown & classic share (`до 2000`).
-  * Runtime hours per month + total hours & days watched.
-  * Top-6 Taste Accents across Directors, Countries, and Genres.
-* **Workflows:**
-  * Zero-friction interactive **Demo Mode** + **Supabase Auth** (Email/Password & Google OAuth).
-  * `+ Добавить просмотр` modal with live TMDB Edge Function search & metadata caching.
-  * Drag-and-drop **Smart CSV / Diary Import** (Letterboxd, IMDb, Russian `.txt`, `.json`) with duplicate skipping, automatic rewatch flagging, and Supabase batch `upsert`.
+  * Monthly grouped bar comparison across selectable years, day-of-week distribution, and time-of-day distribution (`Утро / День / Вечер / Ночь`).
+* **Tier 4 — Deep Analytics & Journal:**
+  * 365-day activity heatmap with chronological streak tracking, ratings histogram & trend, release eras (`до 1980` .. `2020-е`), monthly runtime totals, and Top-6 directors, countries & genres.
+  * Searchable/filterable watch journal with bulk selection/deletion, TMDB re-enrichment, duplicate cleanup, formula-safe CSV/JSON export, multi-theme customization, and multi-source import reconciliation (Letterboxd, IMDb, Russian `.txt` diary, Cinelog CSV/JSON).
 
 ---
 
-## Phase 1–4 Setup & Execution Checklist
+## Setup & Local Development
 
 1. **Install & Configure Environment:**
-   * Copy `.env.example` to `.env` and fill in `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`.
-   * Run `npm install` and verify locally with `npm run dev`.
-2. **Apply Database Migration (`supabase/migrations/20261120110000_init_cinelog.sql`):**
-   * `supabase link --project-ref <your-project-ref>`
-   * `supabase db push`
-   * Enable Google OAuth provider in Supabase Dashboard → Authentication → Providers if desired.
-3. **Deploy TMDB Edge Function (`supabase/functions/tmdb-proxy/index.ts`):**
-   * Set secret: `supabase secrets set TMDB_READ_ACCESS_TOKEN=<your-tmdb-v4-token>`
-   * Deploy: `supabase functions deploy tmdb-proxy --no-verify-jwt` (auth JWT is verified inside the function via `getClaims()` / `getUser()`).
-4. **Verify Tests & Production Build:**
-   * `npm run typecheck`
-   * `npm test`
-   * `npm run build`
-5. **Live Deployment (GitHub Pages):**
-   * Automatically builds and deploys on every push to `main` via `.github/workflows/deploy.yml` to `https://sltrix00.github.io/Cinelog/`.
+   * Copy `.env.example` to `.env` and fill in `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. (Without `.env`, the app runs in local Demo Mode.)
+   * Install dependencies with `npm install` and start the dev server with `npm run dev`.
+2. **Apply Database Migrations (`supabase/migrations/`):**
+   * Link your project via `supabase link --project-ref <your-project-ref>` and push migrations via `supabase db push` (or run the SQL files in order in the Supabase SQL Editor).
+   * Configure optional Google OAuth and Leaked Password Protection in Supabase Dashboard → Authentication.
+3. **Deploy TMDB Edge Function (`supabase/functions/tmdb-proxy/`):**
+   * Set secrets: `TMDB_READ_ACCESS_TOKEN` (required) and optional `ALLOWED_CORS_ORIGINS` (defaults to `https://sltrix00.github.io` + local dev origins when `ENV=development` or `ALLOW_LOCAL_CORS=true`).
+   * `tmdb-proxy` enforces per-IP, per-user, shared-write, and upstream TMDB API quotas backed by Postgres rate-limit RPCs (`consume_proxy_rate_limit`).
+   * Deploy with `--no-verify-jwt` (`verify_jwt = false` in `supabase/config.toml`; ES256/HS256 user JWTs are verified in function code via `auth.getUser()`).
+4. **NPM Scripts:**
+   * `npm run lint` — ESLint check across the codebase
+   * `npm run format:check` — Prettier formatting check
+   * `npm run typecheck` — TypeScript project check (`tsc -b`)
+   * `npm test` — Vitest unit test suite
+   * `npm run build` — Production TypeScript + Vite build into `dist/`
+5. **CI & Live Deployment (GitHub Actions):**
+   * `.github/workflows/ci.yml` validates pull requests (`lint`, `typecheck`, `test`, `build`).
+   * `.github/workflows/deploy.yml` runs `lint`, `typecheck`, `test`, and builds/deploys GitHub Pages on pushes to `main` (set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in GitHub Actions Repository Variables).
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
