@@ -13,6 +13,7 @@ import { getYearColor } from '../lib/demoData';
 import {
   formatAccountButtonLabel,
   formatYearFilterLabel,
+  maskEmailAsPassword,
   sortYearsDesc,
 } from '../lib/headerHelpers';
 import type { YearFilter } from '../types/cinelog';
@@ -373,7 +374,9 @@ export function Header({
                         <div className="text-xs font-semibold text-white truncate">
                           {userNickname?.trim() || 'Аккаунт Cinelog'}
                         </div>
-                        <div className="text-[11px] text-slate-400 truncate mt-0.5">{userEmail}</div>
+                        <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                          {maskEmailAsPassword(userEmail)}
+                        </div>
                       </div>
 
                       <button

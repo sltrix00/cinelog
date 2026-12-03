@@ -157,7 +157,14 @@ export async function updateAccountPassword(newPassword: string) {
 export async function signOutAccount() {
   try {
     if (supabase) {
-      await supabase.auth.signOut();
+      const { error } = await supabase.auth.signOut();
+      if (error) {
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+      }
+    }
+  } catch {
+    if (supabase) {
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
     }
   } finally {
     if (typeof window !== 'undefined') {
@@ -283,15 +290,33 @@ export async function fetchWatchEntries(): Promise<WatchEntry[]> {
   return rows.map(mapRowToWatchEntry);
 }
 
-export async function searchTmdbViaProxy(query: string, year?: number | null): Promise<TmdbSearchResult[]> {
-  if (!supabase || !query.trim()) return [];
-  const { data, error } = await supabase.functions.invoke<{ results: TmdbSearchResult[] }>('tmdb-proxy', {
-    body: { action: 'search', query: query.trim(), year: year ?? undefined, language: 'ru-RU' },
-  });
-  if (error || !data?.results) {
-    return [];
+export async function searchTmdbViaProxyWithError(
+  query: string,
+  year?: number | null
+): Promise<{ results: TmdbSearchResult[]; error: string | null }> {
+  if (!supabase || !query.trim()) {
+    return { results: [], error: null };
   }
-  return data.results;
+  const { data, error, response } = await supabase.functions.invoke<{ results: TmdbSearchResult[] }>(
+    'tmdb-proxy',
+    {
+      body: { action: 'search', query: query.trim(), year: year ?? undefined, language: 'ru-RU' },
+    }
+  );
+  if (error) {
+    const detail = await extractEdgeFunctionErrorMessage(
+      error,
+      'Не удалось выполнить поиск в TMDB.',
+      response
+    );
+    return { results: [], error: detail };
+  }
+  return { results: data?.results ?? [], error: null };
+}
+
+export async function searchTmdbViaProxy(query: string, year?: number | null): Promise<TmdbSearchResult[]> {
+  const { results } = await searchTmdbViaProxyWithError(query, year);
+  return results;
 }
 
 export async function enrichMovieViaProxy(tmdbId: number): Promise<MovieRecord | null> {

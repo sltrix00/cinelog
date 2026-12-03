@@ -188,7 +188,7 @@ export function localizeAuthError(rawMessage: string): string {
   const normalized = trimmed.toLowerCase();
 
   if (normalized.includes('provider is not enabled') || normalized.includes('unsupported provider')) {
-    return 'Вход через Google ещё не включён в настройках Supabase (Authentication → Providers → Google). Пока войдите по email и паролю.';
+    return 'Вход через Google ещё не включён. Пока войдите по email и паролю.';
   }
   if (normalized.includes('invalid login credentials')) {
     return 'Неверный email или пароль.';

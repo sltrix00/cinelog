@@ -764,10 +764,18 @@ export function AuthModal({
                 <>
                   {!isSupabaseConfigured && (
                     <div className="p-3 rounded-xl bg-[#d6b85a]/10 border border-[#d6b85a]/30 text-xs text-[#d6b85a] leading-relaxed">
-                      Сейчас активен автономный <strong>Demo Mode</strong>. Чтобы включить облачную
-                      синхронизацию, добавьте <span className="font-mono">VITE_SUPABASE_URL</span> и{' '}
-                      <span className="font-mono">VITE_SUPABASE_PUBLISHABLE_KEY</span> в{' '}
-                      <span className="font-mono">.env</span>.
+                      Сейчас активен автономный <strong>Demo Mode</strong>.
+                      {import.meta.env.DEV ? (
+                        <>
+                          {' '}
+                          Чтобы включить облачную синхронизацию, добавьте{' '}
+                          <span className="font-mono">VITE_SUPABASE_URL</span> и{' '}
+                          <span className="font-mono">VITE_SUPABASE_PUBLISHABLE_KEY</span> в{' '}
+                          <span className="font-mono">.env</span>.
+                        </>
+                      ) : (
+                        ' Облачная синхронизация и авторизация временно недоступны — данные сохраняются только локально в этом сеансе.'
+                      )}
                     </div>
                   )}
 
